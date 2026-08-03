@@ -1,0 +1,1 @@
+This document contains all the code necessary for reproducing the match run analyses included in the manuscript. Please run all of the chunks in this RMD in order. In order to run the code, one must have access to the potential transplant recipient (PTR) files, which can be obtained through a special data request to the Scientific Registry of Transplant Recipients.
