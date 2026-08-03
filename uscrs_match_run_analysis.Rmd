@@ -1,0 +1,2968 @@
+---
+title: "US-CRS Regression-Based Continuous Risk Score Analysis"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(dplyr)
+library(ggplot2)
+library(ggalluvial)
+library(gridExtra)
+library(scales)
+library(haven)
+library(gt)
+```
+
+# Overview
+
+This analysis creates a regression-based continuous risk score as an alternative to the current US-CRS percentile-based system.
+
+**Key differences:**
+- **Current US-CRS**: Uses 50 quantiles (just ranks patients) - equal score increments ≠ equal risk increments
+- **Our approach**: Min-max scaling of log odds - preserves proportional risk differences
+
+---
+
+``` {r load data}
+
+
+stathist_thor2025q2 = read_sas("~/Desktop/R Project Data/2025 Q2 SAF/stathist_thor2025q2.sas7bdat", NULL)
+
+cand_thor2025q2 = read_sas("~/Desktop/R Project Data/2025 Q2 SAF/cand_thor2025q2.sas7bdat", NULL)
+
+ptr_hr_20190101_20191231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20190101_20191231_pub.sas7bdat", NULL)
+
+ptr_hr_20200101_20201231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20200101_20201231_pub.sas7bdat", NULL)
+
+ptr_hr_20210101_20211231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20210101_20211231_pub.sas7bdat", NULL)
+
+ptr_hr_20220101_20221231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20220101_20221231_pub.sas7bdat", NULL)
+
+ptr_hr_20230101_20231231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20230101_20231231_pub.sas7bdat", NULL)
+
+ptr_hr_20240101_20241231_pub = read_sas("~/Desktop/R Project Data/HRStatJust2509DanielAhn/ptr_hr_20240101_20241231_pub.sas7bdat", NULL)
+
+donor_deceased2025q2 = read_sas("~/Desktop/R Project Data/2025 Q2 SAF/donor_deceased2025q2.sas7bdat", NULL)
+
+load("~/Desktop/R Project Data/USCRS 2.0/mrdat.Rdata")
+
+```
+
+# 1. Create Risk Scores
+
+```{r create_risk_scores}
+
+library(data.table)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+
+statuses <- stathist_thor2025q2 %>% select(PX_ID, CANHX_STAT_CD, CANHX_BEGIN_DT, CANHX_END_DT,
+                                            CAN_REM_DT, CAN_LAST_ACT_STAT_DT, CAN_LAST_INACT_STAT_DT)
+setDT(mrdat)
+setDT(statuses)
+
+statuses[, CANHX_BEGIN_DT         := as.Date(CANHX_BEGIN_DT)]
+statuses[, CANHX_END_DT           := as.Date(CANHX_END_DT)]
+statuses[, CAN_REM_DT             := as.Date(CAN_REM_DT)]
+statuses[, CAN_LAST_ACT_STAT_DT   := as.Date(CAN_LAST_ACT_STAT_DT)]
+statuses[, CAN_LAST_INACT_STAT_DT := as.Date(CAN_LAST_INACT_STAT_DT)]
+mrdat[, current_date := as.Date(current_date)]
+
+# Fill open-ended intervals
+statuses[is.na(CANHX_END_DT), CANHX_END_DT := CAN_REM_DT]
+statuses[is.na(CANHX_END_DT), CANHX_END_DT := as.Date("2099-12-31")]
+
+mrdat_original_nrow <- nrow(mrdat)
+
+mrdat_merged <- statuses[mrdat,
+  on = .(PX_ID, CANHX_BEGIN_DT <= current_date, CANHX_END_DT >= current_date),
+  .(PX_ID, current_date,
+    log_haz_dth_modC, prob_outcome_6wk_modC, prob_surv_6wk_modC,
+    CANHX_STAT_CD = x.CANHX_STAT_CD),
+  nomatch = NA
+]
+
+stopifnot(nrow(mrdat_merged) == mrdat_original_nrow)
+sum(is.na(mrdat_merged$CANHX_STAT_CD))
+
+# Prepare data
+playaround_data <- mrdat_merged
+
+# Hazard percentile plot - Model C only
+percs <- data.frame(
+  percentile = seq(0.01, 1, by = 0.01) * 100,
+  haz_modC   = quantile(exp(playaround_data$log_haz_dth_modC), seq(0.01, 1, by = 0.01))
+)
+
+ggplot(percs, aes(x = percentile, y = haz_modC)) +
+  geom_line(color = "#374e55") +
+  theme_minimal() +
+  labs(x = "Percentile", y = "Hazard", title = "Hazard by Percentile - Model C")
+
+# Risk score construction - Model C only
+log_haz_col <- playaround_data$log_haz_dth_modC
+haz         <- exp(log_haz_col)
+haz_99      <- quantile(haz, 0.99)
+haz_capped  <- pmin(haz, haz_99)
+log_odds    <- log(haz_capped / (1 - haz_capped))
+
+playaround_data$risk_score_modC <- round(
+  1 + 49 * (log_odds - min(log_odds)) / (max(log_odds) - min(log_odds))
+)
+
+cat("\n=== RISK SCORE SUMMARY: modC ===\n")
+print(summary(playaround_data$risk_score_modC))
+
+```
+
+---
+
+# 2. Visualize Raw Hazard Distribution
+
+```{r hazard_distribution, fig.width=12, fig.height=10}
+
+library(gridExtra)
+
+playaround_data$haz_modC <- exp(playaround_data$log_haz_dth_modC)
+haz <- playaround_data$haz_modC
+
+p1 <- ggplot(playaround_data, aes(x = haz_modC)) +
+  geom_histogram(bins = 100, fill = "steelblue", alpha = 0.7) +
+  geom_vline(xintercept = quantile(haz, 0.90), color = "red", linetype = "dashed", linewidth = 1) +
+  geom_vline(xintercept = quantile(haz, 0.95), color = "orange", linetype = "dashed", linewidth = 1) +
+  geom_vline(xintercept = quantile(haz, 0.99), color = "darkred", linetype = "dashed", linewidth = 1) +
+  annotate("text", x = quantile(haz, 0.90), y = Inf, label = "90th", vjust = 1.5, color = "red") +
+  annotate("text", x = quantile(haz, 0.95), y = Inf, label = "95th", vjust = 1.5, color = "orange") +
+  annotate("text", x = quantile(haz, 0.99), y = Inf, label = "99th", vjust = 1.5, color = "darkred") +
+  labs(title = "Raw Hazard Distribution - Model C", x = "6-Week Death Hazard", y = "Count") +
+  theme_minimal()
+
+p2 <- ggplot(playaround_data, aes(x = haz_modC)) +
+  geom_histogram(bins = 100, fill = "steelblue", alpha = 0.7) +
+  geom_vline(xintercept = quantile(haz, c(0.90, 0.95, 0.99)),
+             color = c("red", "orange", "darkred"), linetype = "dashed", linewidth = 1) +
+  scale_y_log10() +
+  labs(title = "Raw Hazard Distribution (Log Scale) - Model C", x = "6-Week Death Hazard", y = "Count (log scale)") +
+  theme_minimal()
+
+p3 <- ggplot(playaround_data, aes(x = factor(CANHX_STAT_CD), y = haz_modC, fill = factor(CANHX_STAT_CD))) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  geom_hline(yintercept = quantile(haz, c(0.90, 0.95, 0.99)),
+             color = c("red", "orange", "darkred"), linetype = "dashed") +
+  labs(title = "Hazard Distribution by Status - Model C", x = "Status", y = "6-Week Death Hazard") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+quantile_df <- data.frame(
+  percentile = seq(0, 100, 1),
+  hazard     = quantile(haz, probs = seq(0, 1, 0.01))
+)
+
+p4 <- ggplot(quantile_df, aes(x = percentile, y = hazard)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 2) +
+  geom_vline(xintercept = c(90, 95, 99), color = c("red", "orange", "darkred"), linetype = "dashed") +
+  labs(title = "Hazard by Percentile - Model C", x = "Percentile", y = "6-Week Death Hazard") +
+  theme_minimal()
+
+grid.arrange(p1, p2, p3, p4, ncol = 2)
+
+cat("\n=== HAZARD DISTRIBUTION SUMMARY: modC ===\n")
+print(summary(haz))
+cat("\n=== KEY PERCENTILES ===\n")
+cat(sprintf("75th: %.4f\n", quantile(haz, 0.75)))
+cat(sprintf("90th: %.4f\n", quantile(haz, 0.90)))
+cat(sprintf("95th: %.4f\n", quantile(haz, 0.95)))
+cat(sprintf("99th: %.4f\n", quantile(haz, 0.99)))
+cat(sprintf("Max:  %.4f\n", max(haz)))
+cat("\n=== RATIO: 99th / 90th ===\n")
+cat(sprintf("%.1f-fold difference\n", quantile(haz, 0.99) / quantile(haz, 0.90)))
+
+```
+
+---
+
+# 3. Visualize Risk Score Distribution
+
+```{r risk_score_distribution, fig.width=12, fig.height=10}
+
+playaround_data_initial <- playaround_data %>%
+  group_by(PX_ID) %>%
+  arrange(current_date) %>%
+  slice(1) %>%
+  ungroup() %>%
+  filter(!is.na(CANHX_STAT_CD))
+
+score <- playaround_data_initial$risk_score_modC
+
+p1 <- ggplot(playaround_data_initial, aes(x = risk_score_modC)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 50,
+                 fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_density(color = "darkblue", linewidth = 1.2) +
+  geom_vline(xintercept = median(score), color = "red", linetype = "dashed", linewidth = 1) +
+  annotate("text", x = median(score), y = Inf,
+           label = paste0("Median = ", median(score)),
+           vjust = 1.5, hjust = -0.1, color = "red", fontface = "bold") +
+  labs(title = "Score Distribution - Model C",
+       subtitle = "1 = Lowest Risk, 50 = Highest Risk",
+       x = "Risk Score", y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+p2 <- ggplot(playaround_data_initial, aes(x = factor(CANHX_STAT_CD), y = risk_score_modC, fill = factor(CANHX_STAT_CD))) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
+  stat_summary(fun = median, geom = "text", aes(label = round(after_stat(y), 1)),
+               vjust = -0.5, size = 3, fontface = "bold") +
+  labs(title = "Score by Status - Model C",
+       x = "Current Status", y = "Risk Score") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold", size = 14))
+
+p3 <- ggplot(playaround_data_initial, aes(x = factor(CANHX_STAT_CD), y = risk_score_modC, fill = factor(CANHX_STAT_CD))) +
+  geom_violin(alpha = 0.6, trim = FALSE) +
+  geom_boxplot(width = 0.2, alpha = 0.8, outlier.alpha = 0) +
+  labs(title = "Score Distribution by Status - Model C",
+       x = "Current Status", y = "Risk Score") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold", size = 14))
+
+cumul_data <- playaround_data_initial %>%
+  arrange(risk_score_modC) %>%
+  mutate(cumulative_pct = 100 * row_number() / n())
+
+p4 <- ggplot(cumul_data, aes(x = risk_score_modC, y = cumulative_pct)) +
+  geom_line(color = "steelblue", linewidth = 1.2) +
+  geom_hline(yintercept = c(25, 50, 75), linetype = "dashed", color = "gray50", alpha = 0.5) +
+  annotate("text", x = 1, y = c(25, 50, 75),
+           label = c("25%", "50%", "75%"),
+           hjust = 0, vjust = -0.5, color = "gray40") +
+  labs(title = "Cumulative Distribution - Model C",
+       x = "Risk Score", y = "Cumulative %") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+grid.arrange(p1, p2, p3, p4, ncol = 2)
+
+```
+
+
+---
+
+# 5. Create 6 Tiers Matched to Status Proportions
+
+```{r create_tiers}
+# # Calculate thresholds using ACTIVE status proportions
+# active_status <- playaround_data_initial$status[playaround_data_initial$status != "inactive"]
+# status_props <- prop.table(table(active_status))
+# cum_props <- cumsum(status_props[1:6])
+# q_probs <- 1 - cum_props
+# 
+# # Get thresholds from ACTIVE patients only
+# active_scores <- playaround_data_initial$risk_score[playaround_data_initial$status != "inactive"]
+# thresholds <- quantile(active_scores, probs = q_probs)
+# 
+# # Override the 0% threshold to be 1 (minimum possible score)
+# thresholds[6] <- 1
+# 
+# cat("\n=== TIER THRESHOLDS ===\n")
+# print(thresholds)
+# 
+# # ===== Assign tiers to ALL observations (including inactive) =====
+# playaround_data_initial$tier_matched <- 6  # Default to tier 6 (lowest risk)
+# playaround_data_initial$tier_matched[playaround_data_initial$risk_score >= thresholds[5]] <- 5
+# playaround_data_initial$tier_matched[playaround_data_initial$risk_score >= thresholds[4]] <- 4
+# playaround_data_initial$tier_matched[playaround_data_initial$risk_score >= thresholds[3]] <- 3
+# playaround_data_initial$tier_matched[playaround_data_initial$risk_score >= thresholds[2]] <- 2
+# playaround_data_initial$tier_matched[playaround_data_initial$risk_score >= thresholds[1]] <- 1
+# 
+# # ===== Check distribution =====
+# cat("\n=== ALL OBSERVATIONS - TIER DISTRIBUTION ===\n")
+# print(table(playaround_data_initial$tier_matched))
+# print(prop.table(table(playaround_data_initial$tier_matched)) * 100)
+# 
+# cat("\n=== ACTIVE ONLY - TIER DISTRIBUTION (should match status props) ===\n")
+# active_tiers <- playaround_data_initial$tier_matched[playaround_data_initial$status != "inactive"]
+# print(table(active_tiers))
+# print(prop.table(table(active_tiers)) * 100)
+# 
+# cat("\n=== CROSS-TAB: STATUS vs TIER (ALL OBSERVATIONS) ===\n")
+# print(table(playaround_data_initial$status, playaround_data_initial$tier_matched))
+```
+
+---
+
+# 6. Visualize Tier Thresholds
+
+```{r tier_thresholds, fig.width=10, fig.height=12}
+
+# distributionplot <- ggplot(playaround_data, aes(x = risk_score)) +
+#   geom_histogram(aes(y = after_stat(density)), bins = 50, 
+#                  fill = "steelblue", alpha = 0.7, color = "white") +
+#   geom_density(color = "darkblue", linewidth = 1.2) +
+#   #geom_vline(xintercept = median(playaround_data_initial$risk_score), 
+#   #           color = "red", linetype = "dashed", linewidth = 1) +
+#   # annotate("text", x = median(playaround_data_initial$risk_score), y = Inf, 
+#   #          label = paste0("Median = ", median(playaround_data_initial$risk_score)), 
+#   #          vjust = 1.5, hjust = -0.1, color = "red", fontface = "bold") +
+#   labs(title = "Regression-Based Risk Score Distribution of ALL OBSERVATIONS",
+#        subtitle = "1 = Lowest Risk, 50 = Highest Risk",
+#        x = "Risk Score", y = "Density") +
+#   theme_minimal() +
+#   theme(plot.title = element_text(face = "bold", size = 14))
+# 
+# 
+# 
+# # Create threshold dataframe for plotting
+# threshold_df <- data.frame(
+#   tier = 1:6,
+#   threshold = as.numeric(thresholds),
+#   cumulative_pct = cum_props * 100,
+#   tier_pct = c(cum_props[1], diff(cum_props)) * 100
+# )
+# 
+# # Plot 1: Distribution with threshold lines
+# p1 <- ggplot(playaround_data, aes(x = risk_score)) +
+#   geom_histogram(bins = 50, fill = "lightblue", alpha = 0.7, color = "white") +
+#   geom_vline(data = threshold_df, aes(xintercept = threshold, color = factor(tier)),
+#              linewidth = 1.2, linetype = "dashed") +
+#   geom_text(data = threshold_df, 
+#             aes(x = threshold, y = Inf, label = sprintf("T%d (%.1f%%)\n≥%d", 
+#                                                         tier, tier_pct, round(threshold))),
+#             vjust = 1.2, hjust = -0.1, size = 3, fontface = "bold") +
+#   scale_color_brewer(palette = "Set1", name = "Tier") +
+#   labs(title = "Risk Score Distribution with Tier Thresholds",
+#        subtitle = "6 tiers matched to current status 1-6 proportions at initial listing",
+#        x = "Risk Score", y = "Count") +
+#   theme_minimal() +
+#   theme(plot.title = element_text(face = "bold", size = 14),
+#         legend.position = "none")
+# 
+# # Plot 2: Threshold table visualization
+# p2 <- ggplot(threshold_df, aes(x = factor(tier), y = threshold, fill = factor(tier))) +
+#   geom_col(alpha = 0.8, width = 0.7) +
+#   geom_text(aes(label = sprintf("≥%d\n%.2f%%", 
+#                                 round(threshold), tier_pct)),
+#             vjust = -0.5, fontface = "bold", size = 3.5) +
+#   scale_fill_brewer(palette = "Set1") +
+#   labs(title = "Tier Thresholds",
+#        x = "Tier (1 = Highest Risk)", y = "Minimum Risk Score") +
+#   theme_minimal() +
+#   theme(legend.position = "none",
+#         plot.title = element_text(face = "bold", size = 14)) +
+#   ylim(0, max(threshold_df$threshold) * 1.15)
+# 
+# # Plot 3: Cumulative percentage chart
+# p3 <- ggplot(threshold_df, aes(x = threshold, y = cumulative_pct)) +
+#   geom_step(color = "steelblue", linewidth = 1.5, direction = "vh") +
+#   geom_point(size = 4, color = "steelblue") +
+#   geom_text(aes(label = sprintf("T%d: %.1f%%", tier, cumulative_pct)),
+#             vjust = -1, fontface = "bold", size = 3) +
+#   labs(title = "Cumulative Tier Assignment",
+#        x = "Risk Score Threshold", y = "Cumulative % in Higher Tiers") +
+#   theme_minimal() +
+#   theme(plot.title = element_text(face = "bold", size = 14)) +
+#   ylim(0, 105)
+# 
+# # Display all plots
+# grid.arrange(p1, p2, p3, ncol = 1, heights = c(1.2, 0.9, 0.9))
+# 
+# # Print threshold table
+# cat("\n=== TIER THRESHOLDS (6 TIERS) ===\n")
+# print(threshold_df, row.names = FALSE)
+# 
+# cat("\n=== ORIGINAL STATUS 1-6 PROPORTIONS ===\n")
+# print(status_props[1:6] * 100)
+```
+
+
+---
+
+# 8. Tier Score Ranges
+
+```{r tier_ranges}
+
+# # Scheme 1: Equal 10-point bands
+# playaround_data$tier_modC <- case_when(
+#   playaround_data$risk_score_modC == 50 ~ 1,
+#   playaround_data$risk_score_modC >= 40 ~ 2,
+#   playaround_data$risk_score_modC >= 30 ~ 3,
+#   playaround_data$risk_score_modC >= 20 ~ 4,
+#   playaround_data$risk_score_modC >= 10 ~ 5,
+#   TRUE                                  ~ 6
+# )
+# 
+# cat("\n=== TIER DISTRIBUTION: modC (Scheme 1 - Equal 10-point bands) ===\n")
+# print(table(playaround_data$tier_modC))
+# print(round(prop.table(table(playaround_data$tier_modC)) * 100, 2))
+
+# Scheme 2: Top-heavy bands
+playaround_data$tier_modC_v2 <- case_when(
+  playaround_data$risk_score_modC == 50 ~ 1,
+  playaround_data$risk_score_modC >= 45 ~ 2,
+  playaround_data$risk_score_modC >= 40 ~ 3,
+  playaround_data$risk_score_modC >= 30 ~ 4,
+  playaround_data$risk_score_modC >= 20 ~ 5,
+  TRUE                                  ~ 6
+)
+
+cat("\n=== TIER DISTRIBUTION: modC_v2 (Scheme 2 - Top-heavy bands) ===\n")
+print(table(playaround_data$tier_modC_v2))
+print(round(prop.table(table(playaround_data$tier_modC_v2)) * 100, 2))
+
+
+```
+
+---
+
+# 9. Counterfactual Allocation Analysis
+
+Load PTR match run data and compare current vs. regression-based sequence positions.
+
+
+``` {r load ptr data}
+
+process_match_year <- function(ptr_data, year_name, start_date = NULL, end_date = NULL) {
+  cat("\n=== Processing", year_name, "===\n")
+  
+  if (!is.null(start_date)) {
+    ptr_data <- ptr_data %>% filter(as.Date(MATCH_SUBMIT_DT) >= start_date)
+  }
+  if (!is.null(end_date)) {
+    ptr_data <- ptr_data %>% filter(as.Date(MATCH_SUBMIT_DT) <= end_date)
+  }
+  
+  pediatric_status_codes <- c(1010, 1020, 1030, 2010, 2020, 2030)
+  
+  ptr_data <- ptr_data %>%
+    dplyr::select(MATCH_ID, MATCH_SUBMIT_DT, MATCH_ORG, DONOR_ID, PX_ID,
+                  PTR_SEQUENCE_NUM, PTR_CLASS_ALLOC_CAT, PTR_STAT_CD,
+                  PTR_DISTANCE, PTR_OFFER_ACPT, PTR_ACTIVATE_DT) %>%
+    mutate(is_pediatric = PTR_STAT_CD %in% pediatric_status_codes)
+  
+  cat("Rows before merge:", nrow(ptr_data), "\n")
+  cat("Pediatric candidates:", sum(ptr_data$is_pediatric), "\n")
+  cat("Adult candidates:", sum(!ptr_data$is_pediatric), "\n")
+  
+  ptr_adults <- ptr_data %>% filter(!is_pediatric)
+  ptr_peds   <- ptr_data %>% filter(is_pediatric)
+  
+  # Adults: merge US-CRS scores
+  ptr_adults_merged <- ptr_adults %>%
+    left_join(
+      playaround_data %>%
+        dplyr::select(PX_ID, current_date, tier_modC_v2, risk_score_modC),
+      by = "PX_ID",
+      relationship = "many-to-many"
+    ) %>%
+    filter(as.Date(MATCH_SUBMIT_DT) >= current_date &
+             as.Date(MATCH_SUBMIT_DT) < current_date + 14) %>%
+    group_by(MATCH_ID, PX_ID) %>%
+    slice(1) %>%
+    ungroup()
+  
+  # Pediatric candidates: assign synthetic risk_score_modC for National US-CRS only
+  # tier_modC_v2 is NA — pediatric candidates use PTR_STAT_CD in 6-Status US-CRS
+  ptr_peds_merged <- ptr_peds %>%
+    mutate(
+      current_date    = as.Date(NA),
+      tier_modC_v2    = NA_real_,
+      risk_score_modC = case_when(
+        PTR_STAT_CD %in% c(1010, 2010) ~ 50,  # Status 1A
+        PTR_STAT_CD %in% c(1020, 2020) ~ 49,  # Status 1B
+        PTR_STAT_CD %in% c(1030, 2030) ~ 44,  # Status 2
+        TRUE ~ NA_real_
+      )
+    )
+  
+  ptr_merged <- bind_rows(ptr_adults_merged, ptr_peds_merged)
+  cat("Rows after merge:", nrow(ptr_merged), "\n")
+  
+  # Blood type & donor info
+  ptr_merged <- ptr_merged %>%
+    left_join(cand_thor2025q2 %>% dplyr::select(PX_ID, CAN_ABO), by = "PX_ID") %>%
+    left_join(donor_deceased2025q2 %>% dplyr::select(DONOR_ID, DON_ABO, DON_AGE), by = "DONOR_ID") %>%
+    mutate(
+      can_blood_type = case_when(
+        CAN_ABO %in% c("A", "A1", "A2") ~ "A",
+        CAN_ABO %in% c("A1B", "A2B")    ~ "AB",
+        TRUE ~ CAN_ABO),
+      don_blood_type = case_when(
+        DON_ABO %in% c("A", "A1", "A2") ~ "A",
+        DON_ABO %in% c("A1B", "A2B")    ~ "AB",
+        TRUE ~ DON_ABO),
+      BLOOD = case_when(
+        don_blood_type == "O" & (can_blood_type == "A" | can_blood_type == "AB") ~ 1,
+        TRUE ~ 0)
+    )
+  
+  # Active waiting time
+  cat("Calculating waiting times...\n")
+  active_waiting <- stathist_thor2025q2 %>%
+    filter(!(CANHX_STAT_CD %in% c(1999, 2999, 7999))) %>%
+    dplyr::select(PX_ID, CANHX_BEGIN_DT, CANHX_END_DT, CANHX_STAT_CD)
+  
+  ptr_with_waiting <- ptr_merged %>%
+    left_join(active_waiting, by = "PX_ID", relationship = "many-to-many") %>%
+    filter(CANHX_BEGIN_DT <= as.Date(MATCH_SUBMIT_DT)) %>%
+    mutate(
+      period_end   = pmin(CANHX_END_DT, as.Date(MATCH_SUBMIT_DT), na.rm = TRUE),
+      days_counted = as.numeric(difftime(period_end, CANHX_BEGIN_DT, units = "days"))
+    ) %>%
+    group_by(MATCH_ID, PX_ID, DONOR_ID, PTR_SEQUENCE_NUM) %>%
+    summarize(
+      total_active_days = sum(days_counted, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    right_join(ptr_merged, by = c("MATCH_ID", "PX_ID", "DONOR_ID", "PTR_SEQUENCE_NUM"))
+  
+  rm(ptr_data, ptr_adults, ptr_peds, ptr_merged, ptr_adults_merged, ptr_peds_merged, active_waiting)
+  gc()
+  
+  cat("Final rows:", nrow(ptr_with_waiting), "\n")
+  return(ptr_with_waiting)
+}
+
+# ===========================
+# PROCESS EACH YEAR (2019-2024) — PRIMARY ANALYSIS
+# ===========================
+end_date <- as.Date("2024-12-31")
+
+ptr_2019 <- process_match_year(ptr_hr_20190101_20191231_pub, "2019", start_date = as.Date("2019-01-01"))
+ptr_2020 <- process_match_year(ptr_hr_20200101_20201231_pub, "2020")
+ptr_2021 <- process_match_year(ptr_hr_20210101_20211231_pub, "2021")
+ptr_2022 <- process_match_year(ptr_hr_20220101_20221231_pub, "2022")
+ptr_2023 <- process_match_year(ptr_hr_20230101_20231231_pub, "2023")
+ptr_2024 <- process_match_year(ptr_hr_20240101_20241231_pub, "2024", end_date = end_date)
+
+cat("\n=== Combining 2019-2024 (Primary Analysis) ===\n")
+ptr_with_waiting <- bind_rows(ptr_2019, ptr_2020, ptr_2021, ptr_2022, ptr_2023, ptr_2024)
+cat("Total rows:", nrow(ptr_with_waiting), "\n")
+cat("Total match runs:", n_distinct(ptr_with_waiting$MATCH_ID), "\n")
+cat("Pediatric candidates:", sum(ptr_with_waiting$is_pediatric), "\n")
+cat("Date range:", format(range(as.Date(ptr_with_waiting$MATCH_SUBMIT_DT))), "\n")
+
+# Complete match runs: all adult candidates must have US-CRS scores
+# Pediatric candidates have synthetic risk_score_modC so none should be NA
+complete_match_runs <- ptr_with_waiting %>%
+  group_by(MATCH_ID) %>%
+  filter(all(!is.na(risk_score_modC))) %>%
+  ungroup()
+
+# Filter to match runs with at least one adult
+complete_match_runs <- complete_match_runs %>%
+  group_by(MATCH_ID) %>%
+  filter(any(!is_pediatric)) %>%
+  ungroup()
+
+n_total    <- n_distinct(ptr_with_waiting$MATCH_ID)
+n_complete <- n_distinct(complete_match_runs$MATCH_ID)
+n_dropped  <- n_total - n_complete
+
+cat("\nMatch runs total:", n_total, "\n")
+cat("Complete match runs:", n_complete, "\n")
+cat("Dropped:", n_dropped, "\n")
+cat(sprintf("Pct retained: %.1f%%\n", 100 * n_complete / n_total))
+
+ptr_accepted <- complete_match_runs %>%
+  group_by(MATCH_ID) %>%
+  filter(any(PTR_OFFER_ACPT == "Y")) %>%
+  arrange(MATCH_ID, PTR_SEQUENCE_NUM) %>%
+  ungroup()
+
+cat("\nMatch runs with accepted offers:", n_distinct(ptr_accepted$MATCH_ID), "\n")
+cat("Total rows in ptr_accepted:", nrow(ptr_accepted), "\n")
+cat("\n=== Ready for primary counterfactual analysis ===\n")
+
+
+```
+
+
+``` {r score descriptions}
+
+
+library(ggplot2)
+library(patchwork)
+
+# PANEL A: BY RISK SCORE
+score_summary <- playaround_data %>%
+  group_by(risk_score_modC) %>%
+  summarize(
+    median_haz = median(prob_outcome_6wk_modC, na.rm = TRUE),
+    q25        = quantile(prob_outcome_6wk_modC, 0.25, na.rm = TRUE),
+    q75        = quantile(prob_outcome_6wk_modC, 0.75, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  rename(score = risk_score_modC)
+
+pA <- ggplot(score_summary, aes(x = score, y = median_haz)) +
+  geom_col(fill = "#00a1d5") +
+  geom_errorbar(aes(ymin = q25, ymax = q75), width = 0.3, color = "black", linewidth = 0.6) +
+  scale_x_continuous(breaks = seq(0, 50, 10)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  labs(
+    title = "Predicted 6-Week Mortality by US-CRS",
+    x     = "US-CRS Risk Score (1–50)",
+    y     = "Predicted 6-Week Mortality Probability",
+    tag   = "A"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.tag   = element_text(face = "bold", size = 16),
+    axis.text  = element_text(size = 13),
+    axis.title = element_text(size = 13)
+  )
+
+# PANEL B: SCHEME 2 ONLY
+tier_summary <- playaround_data %>%
+  group_by(tier_modC_v2) %>%
+  summarize(
+    median_haz = median(prob_outcome_6wk_modC, na.rm = TRUE),
+    q25        = quantile(prob_outcome_6wk_modC, 0.25, na.rm = TRUE),
+    q75        = quantile(prob_outcome_6wk_modC, 0.75, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  rename(tier = tier_modC_v2)
+
+pB <- ggplot(tier_summary, aes(x = factor(tier), y = median_haz)) +
+  geom_col(fill = "#df8f44") +
+  geom_errorbar(aes(ymin = q25, ymax = q75), width = 0.3, color = "black", linewidth = 0.6) +
+  geom_text(aes(label = scales::percent(median_haz, accuracy = 0.01)),
+            vjust = -0.5, fontface = "bold", size = 4) +
+  scale_x_discrete(limits = rev) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.01)) +
+  labs(
+    title = "Predicted 6-Week Mortality by 6-Status US-CRS",
+    x     = "6-Status US-CRS",
+    y     = "Predicted 6-Week Mortality Probability",
+    tag   = "B"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.tag   = element_text(face = "bold", size = 16),
+    axis.text  = element_text(size = 13),
+    axis.title = element_text(size = 13)
+  )
+
+p_combined <- pA / pB
+print(p_combined)
+
+postscript("/Users/danielahn/Downloads/figure_tiers.eps",
+           width = 8, height = 10, horizontal = FALSE,
+           onefile = FALSE, paper = "special")
+print(p_combined)
+dev.off()
+
+file.exists("/Users/danielahn/Downloads/figure_tiers.eps")
+
+```
+
+```{r create_classifications}
+
+# ===========================
+# COUNTERFACTUAL: 6-STATUS US-CRS (SCHEME 2 - PRIMARY)
+# ===========================
+cat("\n=== Creating Counterfactual: 6-Status US-CRS Scheme 2 ===\n")
+
+ptr_counterfactual_modC_tier_v2 <- ptr_accepted %>%
+  mutate(
+    classification_modC_v2 = case_when(
+      # ===========================
+      # ADULT DONORS (DON_AGE >= 18) — Table 6-7
+      # ===========================
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE <= 500 ~ 1,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE <= 500 ~ 2,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 2) & PTR_DISTANCE <= 500 ~ 3,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 2) & PTR_DISTANCE <= 500 ~ 4,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE <= 250 ~ 5,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE <= 250 ~ 6,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 7,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 8,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 2) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 9,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 2) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 10,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE <= 250 ~ 11,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE <= 250 ~ 12,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 13,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 14,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE <= 250 ~ 15,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE <= 250 ~ 16,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 17,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 18,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE <= 250 ~ 19,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE <= 250 ~ 20,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 21,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 22,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 2) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 23,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 2) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 24,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 25,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 26,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 27,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 28,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 29,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 30,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 31,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 32,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 33,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 34,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 2) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 35,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 2) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 36,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 37,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 38,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 39,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 40,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 41,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 42,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 43,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 44,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 2500 ~ 45,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 1 | PTR_STAT_CD %in% c(1010, 2010)) & PTR_DISTANCE > 2500 ~ 46,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 2) & PTR_DISTANCE > 2500 ~ 47,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 2) & PTR_DISTANCE > 2500 ~ 48,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 2500 ~ 49,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 3 | PTR_STAT_CD %in% c(1020, 2020)) & PTR_DISTANCE > 2500 ~ 50,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 51,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 52,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 53,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 54,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 55,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 56,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 57,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 58,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 59,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 60,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 61,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 62,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 4) & PTR_DISTANCE > 2500 ~ 63,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 4) & PTR_DISTANCE > 2500 ~ 64,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 5) & PTR_DISTANCE > 2500 ~ 65,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 5) & PTR_DISTANCE > 2500 ~ 66,
+      DON_AGE >= 18 & BLOOD == 0 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 2500 ~ 67,
+      DON_AGE >= 18 & BLOOD == 1 & (tier_modC_v2 == 6 | PTR_STAT_CD %in% c(1030, 2030)) & PTR_DISTANCE > 2500 ~ 68,
+      # ===========================
+      # PEDIATRIC DONORS (DON_AGE < 18) — Table 6-8
+      # ===========================
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE <= 500 ~ 1,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE <= 500 ~ 2,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE <= 250 ~ 3,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE <= 250 ~ 4,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE <= 250 ~ 5,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE <= 250 ~ 6,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE <= 500 ~ 7,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE <= 500 ~ 8,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 9,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 10,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 11,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 12,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE <= 250 ~ 13,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE <= 250 ~ 14,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE <= 250 ~ 15,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE <= 250 ~ 16,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE <= 250 ~ 17,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE <= 250 ~ 18,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 19,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 20,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 21,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 22,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 23,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 24,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE <= 250 ~ 25,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE <= 250 ~ 26,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE <= 250 ~ 27,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE <= 250 ~ 28,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 29,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 30,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 31,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 32,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 33,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 34,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 35,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 36,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 37,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 38,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 39,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 40,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 41,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 42,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 43,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 44,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 45,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE > 250 & PTR_DISTANCE <= 500 ~ 46,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 47,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 48,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 49,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE > 500 & PTR_DISTANCE <= 1000 ~ 50,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 51,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 52,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 53,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 54,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 55,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 56,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 57,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 58,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 59,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 60,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 61,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 62,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 63,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 64,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 65,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 66,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 67,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE > 1000 & PTR_DISTANCE <= 1500 ~ 68,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 69,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 70,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 71,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 72,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 73,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 74,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 75,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 76,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 77,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 78,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 79,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 80,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 81,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 82,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 83,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 84,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 85,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE > 1500 & PTR_DISTANCE <= 2500 ~ 86,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 2500 ~ 87,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1010, 2010) & PTR_DISTANCE > 2500 ~ 88,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 1 & PTR_DISTANCE > 2500 ~ 89,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 1 & PTR_DISTANCE > 2500 ~ 90,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 2 & PTR_DISTANCE > 2500 ~ 91,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 2 & PTR_DISTANCE > 2500 ~ 92,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 2500 ~ 93,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1020, 2020) & PTR_DISTANCE > 2500 ~ 94,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 3 & PTR_DISTANCE > 2500 ~ 95,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 3 & PTR_DISTANCE > 2500 ~ 96,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 4 & PTR_DISTANCE > 2500 ~ 97,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 4 & PTR_DISTANCE > 2500 ~ 98,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 5 & PTR_DISTANCE > 2500 ~ 99,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 5 & PTR_DISTANCE > 2500 ~ 100,
+      DON_AGE < 18 & BLOOD == 0 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 2500 ~ 101,
+      DON_AGE < 18 & BLOOD == 1 & PTR_STAT_CD %in% c(1030, 2030) & PTR_DISTANCE > 2500 ~ 102,
+      DON_AGE < 18 & BLOOD == 0 & tier_modC_v2 == 6 & PTR_DISTANCE > 2500 ~ 103,
+      DON_AGE < 18 & BLOOD == 1 & tier_modC_v2 == 6 & PTR_DISTANCE > 2500 ~ 104,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  group_by(MATCH_ID) %>%
+  arrange(classification_modC_v2, -total_active_days) %>%
+  mutate(
+    new_sequence_modC_tier_v2    = row_number(),
+    sequence_change_modC_tier_v2 = new_sequence_modC_tier_v2 - PTR_SEQUENCE_NUM,
+    positions_moved_modC_tier_v2 = abs(sequence_change_modC_tier_v2),
+    moved_up_modC_tier_v2        = sequence_change_modC_tier_v2 < 0,
+    moved_down_modC_tier_v2      = sequence_change_modC_tier_v2 > 0
+  ) %>%
+  ungroup()
+
+cat("=== COUNTERFACTUAL: 6-STATUS US-CRS SCHEME 2 COMPLETE ===\n")
+cat("Rows:", nrow(ptr_counterfactual_modC_tier_v2), "\n")
+gc()
+
+# ===========================
+# COUNTERFACTUAL: NATIONAL US-CRS
+# ===========================
+cat("\n=== Creating Counterfactual: National US-CRS ===\n")
+
+ptr_counterfactual_modC_rs <- ptr_accepted %>%
+  mutate(
+    classification_modC_rs = case_when(
+      # Adult donors: single continuous formula for all candidates
+      DON_AGE >= 18 ~ (50 - risk_score_modC) * 2 + BLOOD + 1,
+      # Pediatric donors: pediatric candidates get priority by status then blood type
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1010, 2010) & BLOOD == 0 ~ 1,
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1010, 2010) & BLOOD == 1 ~ 2,
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1020, 2020) & BLOOD == 0 ~ 3,
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1020, 2020) & BLOOD == 1 ~ 4,
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1030, 2030) & BLOOD == 0 ~ 5,
+      DON_AGE < 18 & PTR_STAT_CD %in% c(1030, 2030) & BLOOD == 1 ~ 6,
+      # Adults follow after all pediatric candidates, ranked by continuous score
+      DON_AGE < 18 & !is_pediatric ~ 6 + (50 - risk_score_modC) * 2 + BLOOD + 1,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  group_by(MATCH_ID) %>%
+  arrange(classification_modC_rs, PTR_DISTANCE, -total_active_days) %>%
+  mutate(
+    new_sequence_modC_rs    = row_number(),
+    sequence_change_modC_rs = new_sequence_modC_rs - PTR_SEQUENCE_NUM,
+    positions_moved_modC_rs = abs(sequence_change_modC_rs),
+    moved_up_modC_rs        = sequence_change_modC_rs < 0,
+    moved_down_modC_rs      = sequence_change_modC_rs > 0
+  ) %>%
+  ungroup()
+
+cat("=== COUNTERFACTUAL: NATIONAL US-CRS COMPLETE ===\n")
+cat("Rows:", nrow(ptr_counterfactual_modC_rs), "\n")
+gc()
+
+
+```
+
+
+``` {r sankeys}
+
+# ===========================
+# EXTRACT RECIPIENTS — ADULTS ONLY
+# ===========================
+recipients_tier_v2 <- ptr_counterfactual_modC_tier_v2 %>%
+  filter(PTR_OFFER_ACPT == "Y", !is_pediatric) %>%
+  group_by(PX_ID, MATCH_ID) %>%
+  slice(1) %>%
+  ungroup() %>%
+  dplyr::select(PX_ID, MATCH_ID, PTR_SEQUENCE_NUM, new_sequence_modC_tier_v2)
+
+recipients_rs <- ptr_counterfactual_modC_rs %>%
+  filter(PTR_OFFER_ACPT == "Y", !is_pediatric) %>%
+  group_by(PX_ID, MATCH_ID) %>%
+  slice(1) %>%
+  ungroup() %>%
+  dplyr::select(PX_ID, MATCH_ID, new_sequence_modC_rs)
+
+recipients_all <- recipients_tier_v2 %>%
+  left_join(recipients_rs, by = c("PX_ID", "MATCH_ID"))
+
+cat("Total adult transplant recipients:", nrow(recipients_all), "\n")
+
+# ===========================
+# SANKEYS — ADULTS ONLY
+# ===========================
+library(ggalluvial)
+library(scales)
+
+seq_breaks <- c(0, 1, 5, 10, 25, 50, 100, Inf)
+seq_labels <- c("1", "2-5", "6-10", "11-25", "26-50", "51-100", "100+")
+
+sankey_colors <- c(
+  "1"       = "#374E55",
+  "2-5"     = "#DF8F44",
+  "6-10"    = "#00A1D5",
+  "11-25"   = "#B24745",
+  "26-50"   = "#79AF97",
+  "51-100"  = "#6A6599",
+  "100+"    = "#80796B"
+)
+
+make_sankey <- function(data, new_seq_col, right_label, title) {
+  df <- data %>%
+    mutate(
+      actual_bin   = cut(PTR_SEQUENCE_NUM, breaks = seq_breaks, labels = seq_labels, include.lowest = TRUE),
+      new_bin      = cut(.data[[new_seq_col]], breaks = seq_breaks, labels = seq_labels, include.lowest = TRUE),
+      actual_label = factor(actual_bin, levels = seq_labels),
+      new_label    = factor(new_bin, levels = seq_labels)
+    ) %>%
+    group_by(actual_label, new_label, actual_bin) %>%
+    summarize(count = n(), .groups = "drop")
+
+  ggplot(df, aes(y = count, axis1 = actual_label, axis2 = new_label)) +
+    geom_alluvium(aes(fill = actual_bin), width = 1/12, alpha = 0.7) +
+    geom_stratum(width = 1/12, fill = "white", color = "black") +
+    geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 4) +
+    scale_x_discrete(limits = c("6-Status", right_label), expand = c(.05, .05)) +
+    scale_y_continuous(labels = comma) +
+    scale_fill_manual(values = sankey_colors) +
+    labs(title = title, y = "Number of Accepted Donor Hearts by Adult Recipients",
+         fill = "Sequence at Acceptance") +
+    theme_minimal(base_size = 15) +
+    theme(legend.position = "bottom",
+          plot.title = element_text(face = "bold"),
+          axis.text.x = element_text(face = "bold"))
+}
+
+p_sankey_v2 <- make_sankey(recipients_all, "new_sequence_modC_tier_v2",
+                            "6-Status US-CRS", "6-Status US-CRS")
+p_sankey_rs <- make_sankey(recipients_all, "new_sequence_modC_rs",
+                            "National US-CRS", "National US-CRS")
+
+print(p_sankey_v2)
+print(p_sankey_rs)
+
+# Combined
+p_v2_noleg <- p_sankey_v2 +
+  scale_x_discrete(limits = c("6-Status:\nSequence", "6-Status US-CRS:\nSequence"), expand = c(.05, .05)) +
+  theme(legend.position = "none", plot.subtitle = element_blank())
+
+p_rs_noleg <- p_sankey_rs +
+  scale_x_discrete(limits = c("6-Status:\nSequence", "National US-CRS:\nSequence"), expand = c(.05, .05)) +
+  theme(legend.position = "none", plot.subtitle = element_blank(), axis.title.y = element_blank())
+
+legend_combined <- cowplot::get_legend(
+  p_sankey_v2 +
+    guides(fill = guide_legend(nrow = 1)) +
+    theme(legend.position = "bottom")
+)
+
+p_combined <- (p_v2_noleg | p_rs_noleg) +
+  plot_annotation(
+    #title      = "Counterfactual Resequencing",
+    tag_levels = "A",
+    theme      = theme(plot.title = element_text(face = "bold", size = 15))
+  )
+
+p_combined_with_legend <- cowplot::plot_grid(
+  p_combined, legend_combined, ncol = 1, rel_heights = c(1, 0.05)
+)
+
+print(p_combined_with_legend)
+
+# ===========================
+# SEQUENCE CHANGE STATISTICS — ADULTS ONLY
+# ===========================
+cat("\n=== SEQUENCE CHANGE FOR ACCEPTED ADULT RECIPIENTS ===\n\n")
+
+for(cf in list(
+  list(name = "6-Status US-CRS", seq_col = "new_sequence_modC_tier_v2"),
+  list(name = "National US-CRS", seq_col = "new_sequence_modC_rs")
+)) {
+  tmp <- recipients_all %>%
+    mutate(
+      seq_change = .data[[cf$seq_col]] - PTR_SEQUENCE_NUM,
+      pos_moved  = abs(seq_change)
+    )
+
+  cat(cf$name, ":\n")
+  cat("  N accepted:", nrow(tmp), "\n")
+  cat("  Median sequence change:", median(tmp$seq_change, na.rm = TRUE), "\n")
+  cat("  Mean sequence change:  ", round(mean(tmp$seq_change, na.rm = TRUE), 1), "\n")
+  cat("  Stayed same:           ", sum(tmp$seq_change == 0, na.rm = TRUE), "\n")
+  cat("  Moved up (negative):   ", sum(tmp$seq_change < 0, na.rm = TRUE), "\n")
+  cat("  Moved down (positive): ", sum(tmp$seq_change > 0, na.rm = TRUE), "\n")
+  cat("  Median positions moved:", median(tmp$pos_moved, na.rm = TRUE), "\n")
+  cat("  Moved 10+:             ", sum(tmp$pos_moved >= 10, na.rm = TRUE), "\n\n")
+}
+
+cat("\n=== SEQUENCE CHANGE FOR ACCEPTED ADULT RECIPIENTS AT SEQUENCE 1 ===\n\n")
+
+for(cf in list(
+  list(name = "6-Status US-CRS", seq_col = "new_sequence_modC_tier_v2"),
+  list(name = "National US-CRS", seq_col = "new_sequence_modC_rs")
+)) {
+  tmp <- recipients_all %>%
+    filter(PTR_SEQUENCE_NUM == 1) %>%
+    mutate(
+      seq_change = .data[[cf$seq_col]] - PTR_SEQUENCE_NUM,
+      pos_moved  = abs(seq_change)
+    )
+
+  cat(cf$name, ":\n")
+  cat("  N at sequence 1:    ", nrow(tmp), "\n")
+  cat("  Stayed at 1:        ", sum(tmp[[cf$seq_col]] == 1, na.rm = TRUE), "\n")
+  cat("  Bumped off 1:       ", sum(tmp[[cf$seq_col]] > 1, na.rm = TRUE), "\n")
+  cat("  Median new sequence:", median(tmp[[cf$seq_col]], na.rm = TRUE), "\n")
+  cat("  Moved 10+:          ", sum(tmp$pos_moved >= 10, na.rm = TRUE), "\n\n")
+}
+
+rm(tmp)
+
+```
+
+``` {r mortality risk gradient by sequence}
+
+# Join prob_outcome_6wk to complete_match_runs — adults only for mortality figure
+complete_match_runs_haz <- complete_match_runs %>%
+  filter(!is_pediatric) %>%
+  left_join(
+    playaround_data %>%
+      dplyr::select(PX_ID, current_date, prob_outcome_6wk_modC),
+    by = c("PX_ID", "current_date")
+  )
+
+cat("NAs in prob_outcome_6wk_modC:", sum(is.na(complete_match_runs_haz$prob_outcome_6wk_modC)), "\n")
+
+# BASE: CURRENT SYSTEM — adults only, true sequence number
+current_haz <- complete_match_runs_haz %>%
+  dplyr::select(MATCH_ID, PTR_SEQUENCE_NUM, prob_outcome_6wk_modC) %>%
+  rename(sequence = PTR_SEQUENCE_NUM, hazard = prob_outcome_6wk_modC) %>%
+  mutate(System = "6-Status")
+
+# 6-Status US-CRS — adults only
+tier_v2_haz <- ptr_counterfactual_modC_tier_v2 %>%
+  filter(!is_pediatric) %>%
+  left_join(playaround_data %>% dplyr::select(PX_ID, current_date, prob_outcome_6wk_modC),
+            by = c("PX_ID", "current_date")) %>%
+  dplyr::select(MATCH_ID, new_sequence_modC_tier_v2, prob_outcome_6wk_modC) %>%
+  rename(sequence = new_sequence_modC_tier_v2, hazard = prob_outcome_6wk_modC) %>%
+  mutate(System = "6-Status US-CRS")
+
+# National US-CRS — adults only
+rs_haz <- ptr_counterfactual_modC_rs %>%
+  filter(!is_pediatric) %>%
+  left_join(playaround_data %>% dplyr::select(PX_ID, current_date, prob_outcome_6wk_modC),
+            by = c("PX_ID", "current_date")) %>%
+  dplyr::select(MATCH_ID, new_sequence_modC_rs, prob_outcome_6wk_modC) %>%
+  rename(sequence = new_sequence_modC_rs, hazard = prob_outcome_6wk_modC) %>%
+  mutate(System = "National US-CRS")
+
+# Combine and summarize
+haz_long <- bind_rows(current_haz, tier_v2_haz, rs_haz)
+
+haz_summary <- haz_long %>%
+  filter(sequence <= 100) %>%
+  group_by(System, sequence) %>%
+  summarize(
+    median_haz = median(hazard, na.rm = TRUE),
+    q25        = quantile(hazard, 0.25, na.rm = TRUE),
+    q75        = quantile(hazard, 0.75, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  mutate(System = factor(System, levels = c("6-Status", "6-Status US-CRS", "National US-CRS")))
+
+colors_haz <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_haz_by_sequence <- ggplot(haz_summary,
+                            aes(x = sequence, color = System, fill = System)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.15, color = NA) +
+  geom_step(aes(y = median_haz), linewidth = 1.2) +
+  geom_point(aes(y = median_haz), size = 2) +
+  scale_color_manual(values = colors_haz) +
+  scale_fill_manual(values  = colors_haz) +
+  coord_cartesian(xlim = c(1, 100)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  guides(color = guide_legend(nrow = 1), fill = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "Predicted 6-Week Mortality Probability",
+    color = "Allocation System",
+    fill  = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 16),
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+
+print(p_haz_by_sequence)
+
+
+```
+
+``` {r observed mortality}
+
+library(survival)
+library(data.table)
+library(dplyr)
+library(ggplot2)
+
+# ==============================================================================
+# CORE FUNCTIONS
+# ==============================================================================
+km_at_horizon <- function(dt_pos, t_horizon) {
+  fit <- tryCatch(
+    survfit(Surv(time_days, event) ~ 1, data = dt_pos, conf.type = "log-log"),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) return(NULL)
+  
+  times <- fit$time
+  surv  <- fit$surv
+  
+  if (t_horizon <= min(times)) {
+    return(list(mortality = 0, lower = 0, upper = 0, n = nrow(dt_pos)))
+  }
+  
+  valid <- which(times <= t_horizon)
+  idx   <- max(valid)
+  
+  list(
+    mortality = 1 - surv[idx],
+    lower     = 1 - fit$upper[idx],
+    upper     = 1 - fit$lower[idx],
+    n         = nrow(dt_pos)
+  )
+}
+
+# ==============================================================================
+# PREPARE INPUT DATA
+# ==============================================================================
+cat("\n=== Linking outcomes from cand_thor ===\n")
+cand_outcomes <- cand_thor2025q2 %>%
+  dplyr::select(PX_ID, CAN_REM_DT, CAN_REM_CD) %>%
+  mutate(CAN_REM_DT = as.Date(CAN_REM_DT))
+
+prepare_dedup_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, MATCH_SUBMIT_DT, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    mutate(match_date = as.Date(MATCH_SUBMIT_DT),
+           end_date   = match_date + 42) %>%
+    left_join(cand_outcomes, by = "PX_ID") %>%
+    mutate(
+      time_days = case_when(
+        CAN_REM_CD %in% c(8, 13) & CAN_REM_DT >= match_date & CAN_REM_DT <= end_date ~
+          as.numeric(CAN_REM_DT - match_date),
+        CAN_REM_CD == 4 & CAN_REM_DT >= match_date & CAN_REM_DT <= end_date ~
+          as.numeric(CAN_REM_DT - match_date),
+        TRUE ~ 42
+      ),
+      event = case_when(
+        CAN_REM_CD %in% c(8, 13) & CAN_REM_DT >= match_date & CAN_REM_DT <= end_date ~ 1L,
+        TRUE ~ 0L
+      )
+    ) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      time_days,
+      event
+    ) %>%
+    as.data.table()
+}
+
+# ==============================================================================
+# SINGLE DEDUP + KM FUNCTION
+# ==============================================================================
+compute_km_l1 <- function(dt, system_name, p_max = 100, n_min = 20,
+                          t_horizon = 42, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+  
+  # One random match run per candidate per position
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+  
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+  
+  results <- vector("list", p_max)
+  
+  for (p in seq_len(p_max)) {
+    sub <- dt_dedup[position == p]
+    
+    if (nrow(sub) < n_min || sum(sub$event == 1) == 0) {
+      results[[p]] <- tibble(position = p, mortality = NA_real_,
+                             lower = NA_real_, upper = NA_real_, n = nrow(sub))
+      next
+    }
+    
+    res <- km_at_horizon(sub, t_horizon)
+    if (is.null(res)) {
+      results[[p]] <- tibble(position = p, mortality = NA_real_,
+                             lower = NA_real_, upper = NA_real_, n = nrow(sub))
+    } else {
+      results[[p]] <- tibble(position = p, mortality = res$mortality,
+                             lower = res$lower, upper = res$upper, n = res$n)
+    }
+  }
+  
+  bind_rows(results) %>% mutate(System = system_name)
+}
+
+# ==============================================================================
+# PREPARE DATA
+# ==============================================================================
+cat("Preparing input data...\n")
+dt_current <- prepare_dedup_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+cat("6-Status prepared:", nrow(dt_current), "rows\n"); gc()
+
+dt_tier_v2 <- prepare_dedup_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+cat("6-Status US-CRS prepared:", nrow(dt_tier_v2), "rows\n"); gc()
+
+dt_rs <- prepare_dedup_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+cat("National US-CRS prepared:", nrow(dt_rs), "rows\n"); gc()
+
+# ==============================================================================
+# COMPUTE KM FOR EACH SYSTEM
+# ==============================================================================
+cat("\nFitting KM curves...\n")
+km_current <- compute_km_l1(dt_current, "6-Status")
+km_tier_v2 <- compute_km_l1(dt_tier_v2, "6-Status US-CRS")
+km_rs      <- compute_km_l1(dt_rs,      "National US-CRS")
+
+km_combined <- bind_rows(km_current, km_tier_v2, km_rs) %>%
+  filter(!is.na(mortality)) %>%
+  mutate(System = factor(System, levels = c("6-Status", "6-Status US-CRS", "National US-CRS")))
+
+cat("\nSummary at position 1:\n")
+km_combined %>%
+  filter(position == 1) %>%
+  dplyr::select(System, n, mortality, lower, upper) %>%
+  print()
+
+# ==============================================================================
+# FIGURE
+# ==============================================================================
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+# pre-blend toward white to mimic alpha = 0.15 (postscript can't do transparency)
+lighten <- function(cols, amount = 0.15) {
+  rgb(t(amount * col2rgb(cols) + (1 - amount) * 255), maxColorValue = 255)
+}
+colors_ribbon <- setNames(lighten(colors_obs, 0.15), names(colors_obs))
+
+p_km_l1 <- ggplot(km_combined,
+                  aes(x = position, color = System, fill = System)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), color = NA) +
+  geom_line(aes(y = mortality), linewidth = 1.2) +
+  geom_point(aes(y = mortality), size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  scale_fill_manual(values  = colors_ribbon) +
+  coord_cartesian(xlim = c(1, 100)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  guides(color = guide_legend(nrow = 1), fill = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "6-Week Waitlist Mortality (1-KM)",
+    color = "Allocation System",
+    fill  = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+
+print(p_km_l1)
+
+postscript("/Users/danielahn/Downloads/p_km_l1.eps",
+           width = 10, height = 6, horizontal = FALSE,
+           onefile = FALSE, paper = "special")
+print(p_km_l1)
+dev.off()
+
+file.exists("/Users/danielahn/Downloads/p_km_l1.eps")
+
+
+
+
+# Summary at key sequence positions
+key_positions <- c(1, 5, 10, 25, 50, 100)
+
+km_combined %>%
+  filter(position %in% key_positions) %>%
+  dplyr::select(System, position, mortality, lower, upper) %>%
+  arrange(position, System) %>%
+  mutate(
+    mortality_pct = sprintf("%.1f%% (%.1f%%–%.1f%%)", 
+                            mortality * 100, lower * 100, upper * 100)
+  ) %>%
+  dplyr::select(System, position, mortality_pct) %>%
+  pivot_wider(names_from = System, values_from = mortality_pct) %>%
+  arrange(position) %>%
+  print(n = Inf)
+
+
+
+km_combined %>%
+  filter(position >= 1, position <= 100) %>%
+  dplyr::select(System, position, mortality, lower, upper) %>%
+  arrange(position, System) %>%
+  mutate(
+    mortality_pct = sprintf("%.1f%% (%.1f%%–%.1f%%)",
+                            mortality * 100, lower * 100, upper * 100)
+  ) %>%
+  dplyr::select(System, position, mortality_pct) %>%
+  pivot_wider(names_from = System, values_from = mortality_pct) %>%
+  arrange(position) %>%
+  rename(`Sequence Position` = position) %>%
+  gt() %>%
+  tab_header(
+    title    = "6-Week Waitlist Mortality (1-KM) by Match Run Sequence Position",
+    subtitle = "45,530 Complete Match Runs (Jan. 2019 – Dec. 2024)"
+  ) %>%
+  cols_label(
+    `Sequence Position` = "Sequence Position",
+    `6-Status`          = "6-Status",
+    `6-Status US-CRS`   = "6-Status US-CRS",
+    `National US-CRS`   = "National US-CRS"
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(1, 100, 2))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = `Sequence Position`)
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_column_labels(columns = `Sequence Position`)
+  ) %>%
+  tab_footnote(
+    footnote  = "Values represent 6-week waitlist mortality estimate (95% CI) using 1-minus-Kaplan-Meier estimator, censoring at transplant, with one randomly selected match run per candidate per position.",
+    locations = cells_title(groups = "title")
+  ) %>%
+  opt_row_striping(row_striping = FALSE) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+```
+
+
+
+``` {r distance}
+current_distance_all <- complete_match_runs %>%
+  dplyr::select(MATCH_ID, PTR_SEQUENCE_NUM, PTR_DISTANCE) %>%
+  rename(sequence = PTR_SEQUENCE_NUM) %>%
+  mutate(System = "6-Status")
+
+tier_v2_distance_all <- ptr_counterfactual_modC_tier_v2 %>%
+  dplyr::select(MATCH_ID, new_sequence_modC_tier_v2, PTR_DISTANCE) %>%
+  rename(sequence = new_sequence_modC_tier_v2) %>%
+  mutate(System = "6-Status US-CRS")
+
+rs_distance_all <- ptr_counterfactual_modC_rs %>%
+  dplyr::select(MATCH_ID, new_sequence_modC_rs, PTR_DISTANCE) %>%
+  rename(sequence = new_sequence_modC_rs) %>%
+  mutate(System = "National US-CRS")
+
+colors_distance <- c("6-Status"        = "#374e55",
+                     "6-Status US-CRS" = "#df8f44",
+                     "National US-CRS" = "#b24745")
+
+
+summarize_distance <- function(df) {
+  df %>%
+    group_by(System, sequence) %>%
+    summarize(
+      median_distance = median(PTR_DISTANCE, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+
+summary_combined_all <- bind_rows(current_distance_all, tier_v2_distance_all,
+                                  rs_distance_all) %>%
+  summarize_distance()
+
+
+plot_distance_250 <- function(distance_summary, color_map, title) {
+  y_limits <- distance_summary %>%
+    filter(sequence <= 250) %>%
+    summarize(lower = min(median_distance, na.rm = TRUE),
+              upper = max(median_distance, na.rm = TRUE))
+
+  ggplot(distance_summary, aes(x = sequence, color = System)) +
+    geom_line(aes(y = median_distance), linewidth = 1.2) +
+    scale_color_manual(values = color_map) +
+    scale_x_continuous(limits = c(1, 250)) +
+    scale_y_continuous(labels = comma, limits = c(y_limits$lower, y_limits$upper)) +
+    labs(
+      title = title,
+      x     = "Match Run Sequence Position",
+      y     = "Median Distance (NM)",
+      color = "Allocation System"
+    ) +
+    theme_classic(base_size = 16) +
+    theme(
+      plot.title      = element_text(face = "bold", size = 16),
+      axis.text       = element_text(size = 15),
+      axis.title      = element_text(size = 15),
+      legend.text     = element_text(size = 15),
+      legend.title    = element_text(face = "bold", size = 15),
+      legend.position = "bottom"
+    )
+}
+
+p_distance_combined_all <- plot_distance_250(summary_combined_all, colors_distance, "") +
+  guides(color = guide_legend(nrow = 1))
+
+print(p_distance_combined_all)
+
+
+postscript("/Users/danielahn/Downloads/p_distance_combined_all.eps",
+           width = 10, height = 6, horizontal = FALSE,
+           onefile = FALSE, paper = "special")
+print(p_distance_combined_all)
+dev.off()
+
+file.exists("/Users/danielahn/Downloads/p_distance_combined_all.eps")
+
+
+# Summary at key sequence positions
+key_positions <- c(1, 5, 10, 25, 50, 100, 150, 200, 250)
+
+summary_combined_all %>%
+  filter(sequence %in% key_positions) %>%
+  dplyr::select(System, sequence, median_distance, q25, q75) %>%
+  arrange(sequence, System) %>%
+  mutate(across(c(median_distance, q25, q75), round, 1)) %>%
+  print(n = Inf)
+
+cat("\n=== OVERALL MEDIAN DISTANCE (Sequence 1-250) ===\n")
+summary_combined_all %>%
+  filter(sequence <= 250) %>%
+  group_by(System) %>%
+  summarize(
+    overall_median    = round(median(median_distance, na.rm = TRUE), 1),
+    median_at_seq1    = round(median_distance[sequence == 1], 1),
+    median_at_seq10   = round(median_distance[sequence == 10], 1),
+    median_at_seq50   = round(median_distance[sequence == 50], 1),
+    median_at_seq250  = round(median_distance[sequence == 250], 1),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+cat("\n=== CROSSOVER POINTS ===\n")
+current_line <- summary_combined_all %>%
+  filter(System == "6-Status") %>%
+  dplyr::select(sequence, current_median = median_distance)
+
+summary_combined_all %>%
+  filter(System != "6-Status") %>%
+  left_join(current_line, by = "sequence") %>%
+  group_by(System) %>%
+  summarize(
+    crossover_seq = sequence[which(abs(median_distance - current_median) ==
+                                     min(abs(median_distance - current_median)))][1],
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+# GT table
+library(gt)
+
+summary_table <- summary_combined_all %>%
+  filter(sequence %in% key_positions) %>%
+  mutate(median_iqr = sprintf("%.0f (%.0f–%.0f)", median_distance, q25, q75)) %>%
+  dplyr::select(System, sequence, median_iqr) %>%
+  pivot_wider(names_from = System, values_from = median_iqr) %>%
+  arrange(sequence) %>%
+  rename(`Match Run Sequence` = sequence)
+
+summary_table %>%
+  gt() %>%
+  tab_header(
+    title    = "Median Donor-Recipient Distance by Match Run Sequence Position",
+    subtitle = paste(format(n_distinct(complete_match_runs$MATCH_ID), big.mark = ","),
+                     "Complete Match Runs (Jan. 2019 - Dec. 2024)")
+  ) %>%
+  cols_label(
+    `Match Run Sequence` = "Sequence Position",
+    `6-Status`           = "6-Status",
+    `6-Status US-CRS`    = "6-Status US-CRS",
+    `National US-CRS`    = "National US-CRS"
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_footnote(
+    footnote  = "Values represent median distance in nautical miles (NM) with interquartile range",
+    locations = cells_title(groups = "title")
+  ) %>%
+  opt_row_striping()
+
+
+```
+
+
+``` {r distance accepted}
+
+# 
+# 
+# library(ggplot2)
+# library(scales)
+# library(dunn.test)
+# library(gt)
+# 
+# # ===========================
+# # BUILD RECIPIENTS_DISTANCE
+# # ===========================
+# recipients_distance <- recipients_all %>%
+#   left_join(
+#     ptr_accepted %>%
+#       filter(PTR_OFFER_ACPT == "Y") %>%
+#       group_by(MATCH_ID, PX_ID) %>%
+#       slice(1) %>%
+#       ungroup() %>%
+#       dplyr::select(MATCH_ID, PX_ID, PTR_DISTANCE),
+#     by = c("MATCH_ID", "PX_ID")
+#   )
+# 
+# cat("N:", nrow(recipients_distance), "\n")
+# 
+# # ===========================
+# # BASELINE STATS
+# # ===========================
+# baseline_stats <- recipients_distance %>%
+#   summarize(
+#     N      = n(),
+#     Median = median(PTR_DISTANCE, na.rm = TRUE),
+#     Mean   = round(mean(PTR_DISTANCE, na.rm = TRUE), 1)
+#   )
+# 
+# # ===========================
+# # RESHAPE TO LONG FORMAT
+# # ===========================
+# distance_long <- recipients_distance %>%
+#   dplyr::select(PX_ID, MATCH_ID, PTR_DISTANCE, PTR_SEQUENCE_NUM,
+#                 new_sequence_modC_tier, new_sequence_modC_rs,
+#                 new_sequence_modE_tier, new_sequence_modE_rs) %>%
+#   pivot_longer(
+#     cols = c(new_sequence_modC_tier, new_sequence_modC_rs,
+#              new_sequence_modE_tier, new_sequence_modE_rs),
+#     names_to = "counterfactual",
+#     values_to = "new_sequence"
+#   ) %>%
+#   mutate(
+#     counterfactual = recode(counterfactual,
+#                             "new_sequence_modC_tier" = "6-Status US-CRS (Model C)",
+#                             "new_sequence_modC_rs"   = "National US-CRS (Model C)",
+#                             "new_sequence_modE_tier" = "6-Status US-CRS (Model E)",
+#                             "new_sequence_modE_rs"   = "National US-CRS (Model E)"
+#     ),
+#     seq_change = new_sequence - PTR_SEQUENCE_NUM,
+#     direction  = case_when(
+#       seq_change < 0 ~ "Moved Up",
+#       seq_change > 0 ~ "Moved Down",
+#       TRUE           ~ "Stayed Same"
+#     ),
+#     direction = factor(direction, levels = c("Moved Up", "Stayed Same", "Moved Down"))
+#   )
+# 
+# # ===========================
+# # BOXPLOT
+# # ===========================
+# p_dist_direction <- ggplot(distance_long,
+#                            aes(x = direction, y = PTR_DISTANCE, fill = direction)) +
+#   geom_boxplot(alpha = 0.7, outlier.alpha = 0.1) +
+#   facet_wrap(~counterfactual, ncol = 2) +
+#   scale_fill_manual(values = c(
+#     "Moved Up"    = "#374e55",
+#     "Stayed Same" = "#79af97",
+#     "Moved Down"  = "#b24745"
+#   )) +
+#   scale_y_continuous(labels = comma) +
+#   labs(
+#     title    = "Donor-Recipient Distance by Sequence Movement Direction",
+#     subtitle = paste("Among", format(nrow(recipients_distance), big.mark = ","), "Accepted Donor Hearts (Oct. 2018 - Dec. 2024)"),
+#     x        = NULL,
+#     y        = "Donor-Recipient Distance (NM)",
+#     fill     = "Movement Direction"
+#   ) +
+#   theme_classic(base_size = 14) +
+#   theme(
+#     plot.title      = element_text(face = "bold", size = 16),
+#     plot.subtitle   = element_text(size = 13),
+#     axis.text       = element_text(size = 14),
+#     axis.title      = element_text(size = 14),
+#     legend.text     = element_text(size = 14),
+#     legend.title    = element_text(face = "bold", size = 14),
+#     legend.position = "bottom",
+#     strip.text      = element_text(face = "bold", size = 13)
+#   )
+# 
+# print(p_dist_direction)
+# 
+# # ===========================
+# # SUMMARY STATS
+# # ===========================
+# distance_summary_stats <- distance_long %>%
+#   group_by(counterfactual, direction) %>%
+#   summarize(
+#     N      = n(),
+#     Median = median(PTR_DISTANCE, na.rm = TRUE),
+#     Mean   = round(mean(PTR_DISTANCE, na.rm = TRUE), 1),
+#     .groups = "drop"
+#   )
+# 
+# print(distance_summary_stats, n = Inf)
+# 
+# # ===========================
+# # KRUSKAL-WALLIS + DUNN
+# # ===========================
+# kw_results  <- list()
+# r_results   <- list()
+# 
+# for(cf_name in c("6-Status US-CRS (Model C)", "National US-CRS (Model C)",
+#                  "6-Status US-CRS (Model E)", "National US-CRS (Model E)")) {
+#   
+#   cat(sprintf("\n=== %s ===\n", cf_name))
+#   
+#   tmp <- distance_long %>% filter(counterfactual == cf_name)
+#   
+#   kw <- kruskal.test(PTR_DISTANCE ~ direction, data = tmp)
+#   cat(sprintf("Kruskal-Wallis: chi-squared = %.2f, df = %d, p = %.4f\n",
+#               kw$statistic, kw$parameter, kw$p.value))
+#   
+#   n <- nrow(tmp)
+#   k <- length(unique(tmp$direction))
+#   eta_sq <- (kw$statistic - k + 1) / (n - k)
+#   eta_label <- case_when(
+#     eta_sq < 0.01 ~ "negligible",
+#     eta_sq < 0.06 ~ "small",
+#     eta_sq < 0.14 ~ "medium",
+#     TRUE          ~ "large"
+#   )
+#   cat(sprintf("Eta-squared: %.4f (%s)\n", eta_sq, eta_label))
+#   
+#   kw_results[[cf_name]] <- tibble(
+#     counterfactual = cf_name,
+#     KW_p           = ifelse(kw$p.value < 0.0001, "<0.0001", sprintf("%.4f", kw$p.value)),
+#     Eta2           = round(eta_sq, 3)
+#   )
+#   
+#   cat("Dunn post-hoc (Bonferroni):\n")
+#   dunn_result <- dunn.test(tmp$PTR_DISTANCE, tmp$direction,
+#                            method = "bonferroni", kw = FALSE)
+#   
+#   cat("\nPairwise effect sizes (rank-biserial r):\n")
+#   r_rows <- list()
+#   for(i in seq_along(dunn_result$comparisons)) {
+#     r <- abs(dunn_result$Z[i] / sqrt(n))
+#     r_label <- case_when(
+#       r < 0.1 ~ "negligible",
+#       r < 0.3 ~ "small",
+#       r < 0.5 ~ "medium",
+#       TRUE    ~ "large"
+#     )
+#     cat(sprintf("  %s: r = %.3f (%s)\n", dunn_result$comparisons[i], r, r_label))
+#     
+#     # Parse comparison to get direction vs moved down
+#     pair <- dunn_result$comparisons[i]
+#     r_rows[[i]] <- tibble(
+#       counterfactual   = cf_name,
+#       comparison       = pair,
+#       r_value          = round(r, 3),
+#       r_label          = r_label
+#     )
+#   }
+#   r_results[[cf_name]] <- bind_rows(r_rows)
+# }
+# 
+# kw_df <- bind_rows(kw_results)
+# r_df  <- bind_rows(r_results)
+# 
+# # Extract r vs moved down for each direction
+# r_vs_down <- r_df %>%
+#   filter(grepl("Moved Down", comparison)) %>%
+#   mutate(
+#     direction = case_when(
+#       grepl("Moved Up", comparison)   ~ "Moved Up",
+#       grepl("Stayed S", comparison)   ~ "Stayed Same",
+#       TRUE                            ~ NA_character_
+#     ),
+#     r_vs_moved_down = paste0(r_value, " (", r_label, ")")
+#   ) %>%
+#   dplyr::select(counterfactual, direction, r_vs_moved_down)
+# 
+# # ===========================
+# # BUILD FULL TABLE
+# # ===========================
+# baseline_row <- tibble(
+#   counterfactual  = "Current 6-Status System",
+#   direction       = "All",
+#   N               = baseline_stats$N,
+#   Median          = baseline_stats$Median,
+#   Mean            = baseline_stats$Mean,
+#   KW_p            = "—",
+#   Eta2            = NA_real_,
+#   r_vs_moved_down = "—"
+# )
+# 
+# full_table <- distance_summary_stats %>%
+#   mutate(direction = as.character(direction)) %>%
+#   left_join(kw_df, by = "counterfactual") %>%
+#   left_join(r_vs_down, by = c("counterfactual", "direction")) %>%
+#   mutate(
+#     r_vs_moved_down = ifelse(direction == "Moved Down", "—", r_vs_moved_down)
+#   ) %>%
+#   bind_rows(baseline_row, .) %>%
+#   mutate(counterfactual = factor(counterfactual, levels = c(
+#     "Current 6-Status System",
+#     "6-Status US-CRS (Model C)",
+#     "National US-CRS (Model C)",
+#     "6-Status US-CRS (Model E)",
+#     "National US-CRS (Model E)"
+#   ))) %>%
+#   arrange(counterfactual)
+# 
+# full_table <- full_table %>%
+#   mutate(
+#     counterfactual = case_when(
+#       counterfactual == "Current 6-Status System"    ~ "Current 6-Status System",
+#       counterfactual == "6-Status US-CRS (Model C)"  ~ paste0("6-Status US-CRS (Model C) — KW p", kw_df$KW_p[kw_df$counterfactual == "6-Status US-CRS (Model C)"], ", η² = ", kw_df$Eta2[kw_df$counterfactual == "6-Status US-CRS (Model C)"]),
+#       counterfactual == "National US-CRS (Model C)"  ~ paste0("National US-CRS (Model C) — KW p", kw_df$KW_p[kw_df$counterfactual == "National US-CRS (Model C)"], ", η² = ", kw_df$Eta2[kw_df$counterfactual == "National US-CRS (Model C)"]),
+#       counterfactual == "6-Status US-CRS (Model E)"  ~ paste0("6-Status US-CRS (Model E) — KW p", kw_df$KW_p[kw_df$counterfactual == "6-Status US-CRS (Model E)"], ", η² = ", kw_df$Eta2[kw_df$counterfactual == "6-Status US-CRS (Model E)"]),
+#       counterfactual == "National US-CRS (Model E)"  ~ paste0("National US-CRS (Model E) — KW p", kw_df$KW_p[kw_df$counterfactual == "National US-CRS (Model E)"], ", η² = ", kw_df$Eta2[kw_df$counterfactual == "National US-CRS (Model E)"])
+#     )
+#   ) %>%
+#   # Remove KW_p and Eta2 columns since they're now in the label
+#   dplyr::select(-KW_p, -Eta2)
+# 
+# full_table %>%
+#   gt(groupname_col = "counterfactual") %>%
+#   cols_label(
+#     direction       = "Direction",
+#     N               = "N",
+#     Median          = "Median Distance (NM)",
+#     Mean            = "Mean Distance (NM)",
+#     r_vs_moved_down = "r vs. Moved Down"
+#   ) %>%
+#   tab_header(
+#     title    = "Donor-Recipient Distance by Sequence Movement Direction",
+#     subtitle = paste("Among", format(nrow(recipients_distance), big.mark = ","),
+#                      "Accepted Donor Hearts (Oct. 2018 - Dec. 2024)")
+#   ) %>%
+#   tab_spanner(
+#     label   = "Distance (NM)",
+#     columns = c(Median, Mean)
+#   ) %>%
+#   fmt_number(columns = c(N), sep_mark = ",", decimals = 0) %>%
+#   fmt_number(columns = c(Median, Mean), decimals = 1) %>%
+#   fmt_missing(columns = everything(), missing_text = "—") %>%
+#   tab_style(
+#     style = cell_text(weight = "bold"),
+#     locations = cells_row_groups()
+#   ) %>%
+#   tab_style(
+#     style = cell_fill(color = "#f2f2f2"),
+#     locations = cells_body(rows = direction == "Moved Down")
+#   ) %>%
+#   tab_footnote(
+#     footnote = "KW = Kruskal-Wallis test; η² = eta-squared effect size; r = rank-biserial correlation vs. Moved Down group (Dunn post-hoc, Bonferroni corrected)",
+#     locations = cells_column_labels(columns = r_vs_moved_down)
+#   ) %>%
+#   opt_row_striping()
+
+
+```
+
+``` {r supplemental tables}
+
+library(gt)
+library(dplyr)
+
+supp_table_b <- tibble::tribble(
+  ~Classification, ~Candidates, ~Distance,
+  1,  "Adult US-CRS Status 1 or Pediatric Status 1A; Primary Blood Type Match", "500 NM",
+  2,  "Adult US-CRS Status 1 or Pediatric Status 1A; Secondary Blood Type Match", "500 NM",
+  3,  "Adult US-CRS Status 2; Primary Blood Type Match", "500 NM",
+  4,  "Adult US-CRS Status 2; Secondary Blood Type Match", "500 NM",
+  5,  "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "250 NM",
+  6,  "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "250 NM",
+  7,  "Adult US-CRS Status 1 or Pediatric Status 1A; Primary Blood Type Match", "1000 NM",
+  8,  "Adult US-CRS Status 1 or Pediatric Status 1A; Secondary Blood Type Match", "1000 NM",
+  9,  "Adult US-CRS Status 2; Primary Blood Type Match", "1000 NM",
+  10, "Adult US-CRS Status 2; Secondary Blood Type Match", "1000 NM",
+  11, "Adult US-CRS Status 4; Primary Blood Type Match", "250 NM",
+  12, "Adult US-CRS Status 4; Secondary Blood Type Match", "250 NM",
+  13, "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "500 NM",
+  14, "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "500 NM",
+  15, "Adult US-CRS Status 5; Primary Blood Type Match", "250 NM",
+  16, "Adult US-CRS Status 5; Secondary Blood Type Match", "250 NM",
+  17, "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "1000 NM",
+  18, "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "1000 NM",
+  19, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "250 NM",
+  20, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "250 NM",
+  21, "Adult US-CRS Status 1 or Pediatric Status 1A; Primary Blood Type Match", "1500 NM",
+  22, "Adult US-CRS Status 1 or Pediatric Status 1A; Secondary Blood Type Match", "1500 NM",
+  23, "Adult US-CRS Status 2; Primary Blood Type Match", "1500 NM",
+  24, "Adult US-CRS Status 2; Secondary Blood Type Match", "1500 NM",
+  25, "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "1500 NM",
+  26, "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "1500 NM",
+  27, "Adult US-CRS Status 4; Primary Blood Type Match", "500 NM",
+  28, "Adult US-CRS Status 4; Secondary Blood Type Match", "500 NM",
+  29, "Adult US-CRS Status 5; Primary Blood Type Match", "500 NM",
+  30, "Adult US-CRS Status 5; Secondary Blood Type Match", "500 NM",
+  31, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "500 NM",
+  32, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "500 NM",
+  33, "Adult US-CRS Status 1 or Pediatric Status 1A; Primary Blood Type Match", "2500 NM",
+  34, "Adult US-CRS Status 1 or Pediatric Status 1A; Secondary Blood Type Match", "2500 NM",
+  35, "Adult US-CRS Status 2; Primary Blood Type Match", "2500 NM",
+  36, "Adult US-CRS Status 2; Secondary Blood Type Match", "2500 NM",
+  37, "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "2500 NM",
+  38, "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "2500 NM",
+  39, "Adult US-CRS Status 4; Primary Blood Type Match", "1000 NM",
+  40, "Adult US-CRS Status 4; Secondary Blood Type Match", "1000 NM",
+  41, "Adult US-CRS Status 5; Primary Blood Type Match", "1000 NM",
+  42, "Adult US-CRS Status 5; Secondary Blood Type Match", "1000 NM",
+  43, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "1000 NM",
+  44, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "1000 NM",
+  45, "Adult US-CRS Status 1 or Pediatric Status 1A; Primary Blood Type Match", "National",
+  46, "Adult US-CRS Status 1 or Pediatric Status 1A; Secondary Blood Type Match", "National",
+  47, "Adult US-CRS Status 2; Primary Blood Type Match", "National",
+  48, "Adult US-CRS Status 2; Secondary Blood Type Match", "National",
+  49, "Adult US-CRS Status 3 or Pediatric Status 1B; Primary Blood Type Match", "National",
+  50, "Adult US-CRS Status 3 or Pediatric Status 1B; Secondary Blood Type Match", "National",
+  51, "Adult US-CRS Status 4; Primary Blood Type Match", "1500 NM",
+  52, "Adult US-CRS Status 4; Secondary Blood Type Match", "1500 NM",
+  53, "Adult US-CRS Status 5; Primary Blood Type Match", "1500 NM",
+  54, "Adult US-CRS Status 5; Secondary Blood Type Match", "1500 NM",
+  55, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "1500 NM",
+  56, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "1500 NM",
+  57, "Adult US-CRS Status 4; Primary Blood Type Match", "2500 NM",
+  58, "Adult US-CRS Status 4; Secondary Blood Type Match", "2500 NM",
+  59, "Adult US-CRS Status 5; Primary Blood Type Match", "2500 NM",
+  60, "Adult US-CRS Status 5; Secondary Blood Type Match", "2500 NM",
+  61, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "2500 NM",
+  62, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "2500 NM",
+  63, "Adult US-CRS Status 4; Primary Blood Type Match", "National",
+  64, "Adult US-CRS Status 4; Secondary Blood Type Match", "National",
+  65, "Adult US-CRS Status 5; Primary Blood Type Match", "National",
+  66, "Adult US-CRS Status 5; Secondary Blood Type Match", "National",
+  67, "Adult US-CRS Status 6 or Pediatric Status 2; Primary Blood Type Match", "National",
+  68, "Adult US-CRS Status 6 or Pediatric Status 2; Secondary Blood Type Match", "National"
+)
+
+supp_table_b %>%
+  gt() %>%
+  tab_header(
+    title    = "Supplemental Table B. 6-Status US-CRS Allocation Sequence Table: Adult Donors",
+    subtitle = "Hearts from deceased donors \u226518 years old"
+  ) %>%
+  cols_label(
+    Classification = "Classification",
+    Candidates     = "Candidates",
+    Distance       = "Distance from Donor Hospital"
+  ) %>%
+  tab_spanner(
+    label   = "Candidate Criteria",
+    columns = c(Candidates, Distance)
+  ) %>%
+  tab_footnote(
+    footnote  = "Primary Blood Type Match: donor and candidate blood types are compatible. Secondary Blood Type Match: O donor to A or AB candidate.",
+    locations = cells_column_labels(columns = Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "US-CRS status definitions: Status 1 (score 50), Status 2 (scores 45\u201349), Status 3 (scores 40\u201344), Status 4 (scores 30\u201339), Status 5 (scores 20\u201329), Status 6 (scores 1\u201319). Within each classification, candidates are sorted by longest waiting time first.",
+    locations = cells_column_labels(columns = Classification)
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_spanners()
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(1, 68, 2))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = c(Classification, Distance))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_column_labels(columns = c(Classification, Distance))
+  ) %>%
+  cols_width(
+    Classification ~ px(120),
+    Candidates     ~ px(500),
+    Distance       ~ px(180)
+  ) %>%
+  opt_row_striping(row_striping = FALSE) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+library(gt)
+library(dplyr)
+
+supp_table_c <- tibble::tribble(
+  ~Classification, ~Candidates, ~Distance,
+  1,   "Pediatric Status 1A; Primary Blood Type Match", "500 NM",
+  2,   "Pediatric Status 1A; Secondary Blood Type Match", "500 NM",
+  3,   "Adult US-CRS Status 1; Primary Blood Type Match", "250 NM",
+  4,   "Adult US-CRS Status 1; Secondary Blood Type Match", "250 NM",
+  5,   "Adult US-CRS Status 2; Primary Blood Type Match", "250 NM",
+  6,   "Adult US-CRS Status 2; Secondary Blood Type Match", "250 NM",
+  7,   "Pediatric Status 1B; Primary Blood Type Match", "500 NM",
+  8,   "Pediatric Status 1B; Secondary Blood Type Match", "500 NM",
+  9,   "Adult US-CRS Status 1; Primary Blood Type Match", "500 NM",
+  10,  "Adult US-CRS Status 1; Secondary Blood Type Match", "500 NM",
+  11,  "Adult US-CRS Status 2; Primary Blood Type Match", "500 NM",
+  12,  "Adult US-CRS Status 2; Secondary Blood Type Match", "500 NM",
+  13,  "Adult US-CRS Status 3; Primary Blood Type Match", "250 NM",
+  14,  "Adult US-CRS Status 3; Secondary Blood Type Match", "250 NM",
+  15,  "Adult US-CRS Status 4; Primary Blood Type Match", "250 NM",
+  16,  "Adult US-CRS Status 4; Secondary Blood Type Match", "250 NM",
+  17,  "Adult US-CRS Status 5; Primary Blood Type Match", "250 NM",
+  18,  "Adult US-CRS Status 5; Secondary Blood Type Match", "250 NM",
+  19,  "Adult US-CRS Status 3; Primary Blood Type Match", "500 NM",
+  20,  "Adult US-CRS Status 3; Secondary Blood Type Match", "500 NM",
+  21,  "Adult US-CRS Status 4; Primary Blood Type Match", "500 NM",
+  22,  "Adult US-CRS Status 4; Secondary Blood Type Match", "500 NM",
+  23,  "Adult US-CRS Status 5; Primary Blood Type Match", "500 NM",
+  24,  "Adult US-CRS Status 5; Secondary Blood Type Match", "500 NM",
+  25,  "Pediatric Status 2; Primary Blood Type Match", "250 NM",
+  26,  "Pediatric Status 2; Secondary Blood Type Match", "250 NM",
+  27,  "Adult US-CRS Status 6; Primary Blood Type Match", "250 NM",
+  28,  "Adult US-CRS Status 6; Secondary Blood Type Match", "250 NM",
+  29,  "Pediatric Status 1A; Primary Blood Type Match", "1000 NM",
+  30,  "Pediatric Status 1A; Secondary Blood Type Match", "1000 NM",
+  31,  "Adult US-CRS Status 1; Primary Blood Type Match", "1000 NM",
+  32,  "Adult US-CRS Status 1; Secondary Blood Type Match", "1000 NM",
+  33,  "Adult US-CRS Status 2; Primary Blood Type Match", "1000 NM",
+  34,  "Adult US-CRS Status 2; Secondary Blood Type Match", "1000 NM",
+  35,  "Pediatric Status 1B; Primary Blood Type Match", "1000 NM",
+  36,  "Pediatric Status 1B; Secondary Blood Type Match", "1000 NM",
+  37,  "Adult US-CRS Status 3; Primary Blood Type Match", "1000 NM",
+  38,  "Adult US-CRS Status 3; Secondary Blood Type Match", "1000 NM",
+  39,  "Adult US-CRS Status 4; Primary Blood Type Match", "1000 NM",
+  40,  "Adult US-CRS Status 4; Secondary Blood Type Match", "1000 NM",
+  41,  "Adult US-CRS Status 5; Primary Blood Type Match", "1000 NM",
+  42,  "Adult US-CRS Status 5; Secondary Blood Type Match", "1000 NM",
+  43,  "Pediatric Status 2; Primary Blood Type Match", "500 NM",
+  44,  "Pediatric Status 2; Secondary Blood Type Match", "500 NM",
+  45,  "Adult US-CRS Status 6; Primary Blood Type Match", "500 NM",
+  46,  "Adult US-CRS Status 6; Secondary Blood Type Match", "500 NM",
+  47,  "Pediatric Status 2; Primary Blood Type Match", "1000 NM",
+  48,  "Pediatric Status 2; Secondary Blood Type Match", "1000 NM",
+  49,  "Adult US-CRS Status 6; Primary Blood Type Match", "1000 NM",
+  50,  "Adult US-CRS Status 6; Secondary Blood Type Match", "1000 NM",
+  51,  "Pediatric Status 1A; Primary Blood Type Match", "1500 NM",
+  52,  "Pediatric Status 1A; Secondary Blood Type Match", "1500 NM",
+  53,  "Adult US-CRS Status 1; Primary Blood Type Match", "1500 NM",
+  54,  "Adult US-CRS Status 1; Secondary Blood Type Match", "1500 NM",
+  55,  "Adult US-CRS Status 2; Primary Blood Type Match", "1500 NM",
+  56,  "Adult US-CRS Status 2; Secondary Blood Type Match", "1500 NM",
+  57,  "Pediatric Status 1B; Primary Blood Type Match", "1500 NM",
+  58,  "Pediatric Status 1B; Secondary Blood Type Match", "1500 NM",
+  59,  "Adult US-CRS Status 3; Primary Blood Type Match", "1500 NM",
+  60,  "Adult US-CRS Status 3; Secondary Blood Type Match", "1500 NM",
+  61,  "Adult US-CRS Status 4; Primary Blood Type Match", "1500 NM",
+  62,  "Adult US-CRS Status 4; Secondary Blood Type Match", "1500 NM",
+  63,  "Adult US-CRS Status 5; Primary Blood Type Match", "1500 NM",
+  64,  "Adult US-CRS Status 5; Secondary Blood Type Match", "1500 NM",
+  65,  "Pediatric Status 2; Primary Blood Type Match", "1500 NM",
+  66,  "Pediatric Status 2; Secondary Blood Type Match", "1500 NM",
+  67,  "Adult US-CRS Status 6; Primary Blood Type Match", "1500 NM",
+  68,  "Adult US-CRS Status 6; Secondary Blood Type Match", "1500 NM",
+  69,  "Pediatric Status 1A; Primary Blood Type Match", "2500 NM",
+  70,  "Pediatric Status 1A; Secondary Blood Type Match", "2500 NM",
+  71,  "Adult US-CRS Status 1; Primary Blood Type Match", "2500 NM",
+  72,  "Adult US-CRS Status 1; Secondary Blood Type Match", "2500 NM",
+  73,  "Adult US-CRS Status 2; Primary Blood Type Match", "2500 NM",
+  74,  "Adult US-CRS Status 2; Secondary Blood Type Match", "2500 NM",
+  75,  "Pediatric Status 1B; Primary Blood Type Match", "2500 NM",
+  76,  "Pediatric Status 1B; Secondary Blood Type Match", "2500 NM",
+  77,  "Adult US-CRS Status 3; Primary Blood Type Match", "2500 NM",
+  78,  "Adult US-CRS Status 3; Secondary Blood Type Match", "2500 NM",
+  79,  "Adult US-CRS Status 4; Primary Blood Type Match", "2500 NM",
+  80,  "Adult US-CRS Status 4; Secondary Blood Type Match", "2500 NM",
+  81,  "Adult US-CRS Status 5; Primary Blood Type Match", "2500 NM",
+  82,  "Adult US-CRS Status 5; Secondary Blood Type Match", "2500 NM",
+  83,  "Pediatric Status 2; Primary Blood Type Match", "2500 NM",
+  84,  "Pediatric Status 2; Secondary Blood Type Match", "2500 NM",
+  85,  "Adult US-CRS Status 6; Primary Blood Type Match", "2500 NM",
+  86,  "Adult US-CRS Status 6; Secondary Blood Type Match", "2500 NM",
+  87,  "Pediatric Status 1A; Primary Blood Type Match", "National",
+  88,  "Pediatric Status 1A; Secondary Blood Type Match", "National",
+  89,  "Adult US-CRS Status 1; Primary Blood Type Match", "National",
+  90,  "Adult US-CRS Status 1; Secondary Blood Type Match", "National",
+  91,  "Adult US-CRS Status 2; Primary Blood Type Match", "National",
+  92,  "Adult US-CRS Status 2; Secondary Blood Type Match", "National",
+  93,  "Pediatric Status 1B; Primary Blood Type Match", "National",
+  94,  "Pediatric Status 1B; Secondary Blood Type Match", "National",
+  95,  "Adult US-CRS Status 3; Primary Blood Type Match", "National",
+  96,  "Adult US-CRS Status 3; Secondary Blood Type Match", "National",
+  97,  "Adult US-CRS Status 4; Primary Blood Type Match", "National",
+  98,  "Adult US-CRS Status 4; Secondary Blood Type Match", "National",
+  99,  "Adult US-CRS Status 5; Primary Blood Type Match", "National",
+  100, "Adult US-CRS Status 5; Secondary Blood Type Match", "National",
+  101, "Pediatric Status 2; Primary Blood Type Match", "National",
+  102, "Pediatric Status 2; Secondary Blood Type Match", "National",
+  103, "Adult US-CRS Status 6; Primary Blood Type Match", "National",
+  104, "Adult US-CRS Status 6; Secondary Blood Type Match", "National"
+)
+
+supp_table_c %>%
+  gt() %>%
+  tab_header(
+    title    = "Supplemental Table C. 6-Status US-CRS Allocation Sequence Table: Pediatric Donors",
+    subtitle = "Hearts from deceased donors <18 years old"
+  ) %>%
+  cols_label(
+    Classification = "Classification",
+    Candidates     = "Candidates",
+    Distance       = "Distance from Donor Hospital"
+  ) %>%
+  tab_spanner(
+    label   = "Candidate Criteria",
+    columns = c(Candidates, Distance)
+  ) %>%
+  tab_footnote(
+    footnote  = "Primary Blood Type Match: donor and candidate blood types are compatible. Secondary Blood Type Match: O donor to A or AB candidate.",
+    locations = cells_column_labels(columns = Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "US-CRS status definitions: Status 1 (score 50), Status 2 (scores 45\u201349), Status 3 (scores 40\u201344), Status 4 (scores 30\u201339), Status 5 (scores 20\u201329), Status 6 (scores 1\u201319). Within each classification, candidates are sorted by longest waiting time first. Pediatric status designations are unchanged from the current OPTN allocation framework.",
+    locations = cells_column_labels(columns = Classification)
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_spanners()
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(1, 104, 2))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = c(Classification, Distance))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_column_labels(columns = c(Classification, Distance))
+  ) %>%
+  cols_width(
+    Classification ~ px(120),
+    Candidates     ~ px(500),
+    Distance       ~ px(180)
+  ) %>%
+  opt_row_striping(row_striping = FALSE) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+
+
+
+library(gt)
+library(dplyr)
+
+# Generate all 100 classifications
+# Formula: (50 - score) * 2 + BLOOD + 1
+# Score 50 → classifications 1-2, Score 49 → 3-4, ..., Score 1 → 99-100
+# Pediatric synthetic scores: Status 1A → 50, Status 1B → 49, Status 2 → 44
+
+supp_table_d <- tibble::tibble(
+  Classification = 1:100,
+  Score = rep(50:1, each = 2),
+  Blood_Type_Match = rep(c("Primary Blood Type Match", "Secondary Blood Type Match"), 50)
+) %>%
+  mutate(
+    Candidates = case_when(
+      Score == 50 ~ "Adult US-CRS Score 50 or Pediatric Status 1A",
+      Score == 49 ~ "Adult US-CRS Score 49 or Pediatric Status 1B",
+      Score == 44 ~ "Adult US-CRS Score 44 or Pediatric Status 2",
+      TRUE        ~ paste0("Adult US-CRS Score ", Score)
+    )
+  ) %>%
+  mutate(
+    Candidates = paste0(Candidates, "; ", Blood_Type_Match)
+  ) %>%
+  dplyr::select(Classification, Score, Candidates)
+
+supp_table_d %>%
+  gt() %>%
+  tab_header(
+    title    = "Supplemental Table D. National US-CRS Allocation Sequence Table: Adult Donors",
+    subtitle = "Hearts from deceased donors \u226518 years old"
+  ) %>%
+  cols_label(
+    Classification = "Classification",
+    Score          = "US-CRS Score",
+    Candidates     = "Candidates"
+  ) %>%
+  tab_spanner(
+    label   = "Candidate Criteria",
+    columns = c(Score, Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "Primary Blood Type Match: donor and candidate blood types are compatible. Secondary Blood Type Match: O donor to A or AB candidate.",
+    locations = cells_column_labels(columns = Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "Classifications are derived from the formula: (50 \u2212 US-CRS score) \u00d7 2 + blood type indicator + 1, where blood type indicator = 1 for Secondary Blood Type Match and 0 for Primary Blood Type Match. Within each classification, candidates are sorted by distance from donor hospital, then by longest waiting time. Pediatric candidates are assigned synthetic US-CRS scores corresponding to the ceiling of their equivalent adult status tier: Status 1A \u2192 score 50, Status 1B \u2192 score 49, Status 2 \u2192 score 44.",
+    locations = cells_column_labels(columns = Classification)
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_spanners()
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(1, 100, 2))
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#FFF3CD"),
+    locations = cells_body(rows = c(1, 2, 3, 4, 13, 14))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = c(Classification, Score))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_column_labels(columns = c(Classification, Score))
+  ) %>%
+  cols_width(
+    Classification ~ px(120),
+    Score          ~ px(120),
+    Candidates     ~ px(500)
+  ) %>%
+  opt_row_striping(row_striping = FALSE) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_footnote(
+    footnote  = "Highlighted rows include pediatric candidates via synthetic US-CRS score assignment.",
+    locations = cells_body(rows = 1, columns = Candidates)
+  ) %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+
+library(gt)
+library(dplyr)
+
+# Pediatric donors — National US-CRS
+# Classifications 1-6: pediatric candidates by status and blood type (absolute priority)
+# Classifications 7+: adults ranked by continuous score, offset by 6
+# Formula for adults: 6 + (50 - score) * 2 + BLOOD + 1
+# Score 50 → classifications 7-8, Score 49 → 9-10, ..., Score 1 → 105-106
+
+ped_rows <- tibble::tribble(
+  ~Classification, ~Score,     ~Candidates,
+  1,               "—",        "Pediatric Status 1A; Primary Blood Type Match",
+  2,               "—",        "Pediatric Status 1A; Secondary Blood Type Match",
+  3,               "—",        "Pediatric Status 1B; Primary Blood Type Match",
+  4,               "—",        "Pediatric Status 1B; Secondary Blood Type Match",
+  5,               "—",        "Pediatric Status 2; Primary Blood Type Match",
+  6,               "—",        "Pediatric Status 2; Secondary Blood Type Match"
+)
+
+adult_rows <- tibble::tibble(
+  Classification = 7:106,
+  Score_num      = rep(50:1, each = 2),
+  Blood          = rep(c("Primary Blood Type Match", "Secondary Blood Type Match"), 50)
+) %>%
+  mutate(
+    Score      = as.character(Score_num),
+    Candidates = paste0("Adult US-CRS Score ", Score_num, "; ", Blood)
+  ) %>%
+  dplyr::select(Classification, Score, Candidates)
+
+supp_table_e <- bind_rows(ped_rows, adult_rows)
+
+supp_table_e %>%
+  gt() %>%
+  tab_header(
+    title    = "Supplemental Table E. National US-CRS Allocation Sequence Table: Pediatric Donors",
+    subtitle = "Hearts from deceased donors <18 years old"
+  ) %>%
+  cols_label(
+    Classification = "Classification",
+    Score          = "US-CRS Score",
+    Candidates     = "Candidates"
+  ) %>%
+  tab_spanner(
+    label   = "Candidate Criteria",
+    columns = c(Score, Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "Primary Blood Type Match: donor and candidate blood types are compatible. Secondary Blood Type Match: O donor to A or AB candidate.",
+    locations = cells_column_labels(columns = Candidates)
+  ) %>%
+  tab_footnote(
+    footnote  = "Pediatric candidates receive absolute priority in classifications 1\u20136, ranked by status then blood type compatibility, regardless of US-CRS score. Adult candidates follow in classifications 7\u2013106, derived from the formula: 6 + (50 \u2212 US-CRS score) \u00d7 2 + blood type indicator + 1, where blood type indicator = 1 for Secondary Blood Type Match and 0 for Primary Blood Type Match. Within each classification, candidates are sorted by distance from donor hospital, then by longest waiting time.",
+    locations = cells_column_labels(columns = Classification)
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_spanners()
+  ) %>%
+  # Highlight pediatric priority rows
+  tab_style(
+    style     = cell_fill(color = "#D6EAF8"),
+    locations = cells_body(rows = 1:6)
+  ) %>%
+  # Alternating shading for adult rows
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(7, 106, 2))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = c(Classification, Score))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_column_labels(columns = c(Classification, Score))
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold", color = "#1A5276"),
+    locations = cells_body(rows = 1:6, columns = Candidates)
+  ) %>%
+  cols_width(
+    Classification ~ px(120),
+    Score          ~ px(120),
+    Candidates     ~ px(500)
+  ) %>%
+  opt_row_striping(row_striping = FALSE) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_footnote(
+    footnote  = "Blue highlighted rows indicate pediatric candidates with absolute priority for pediatric donor hearts.",
+    locations = cells_body(rows = 1, columns = Candidates)
+  ) %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+```
+
+``` {r uscrs mapping table}
+
+# ===========================
+# US-CRS MAPPING TABLE
+# ===========================
+
+# ===========================
+# US-CRS MAPPING TABLE
+# ===========================
+
+lo_min     <- min(log_odds)
+lo_max     <- max(log_odds)
+haz_99     <- quantile(exp(playaround_data$log_haz_dth_modC), 0.99)
+lo_haz_99  <- log(haz_99 / (1 - haz_99))
+
+boundaries <- tibble(
+  score    = 1:50,
+  lo_lower = lo_min + (score - 1.5) / 49 * (lo_max - lo_min),
+  lo_upper = lo_min + (score - 0.5) / 49 * (lo_max - lo_min)
+) %>%
+  mutate(
+    lo_lower = if_else(score == 1,  lo_min,    lo_lower),
+    lo_upper = if_else(score == 50, lo_haz_99, lo_upper)
+  ) %>%
+  arrange(desc(score)) %>%
+  mutate(
+    logodds_range = case_when(
+      score == 50 ~ sprintf("> %.6f", lo_lower),
+      score == 1  ~ sprintf("\u2264 %.6f", lo_upper),
+      TRUE        ~ sprintf("%.6f \u2013 %.6f", lo_lower, lo_upper)
+    )
+  )
+
+boundaries %>%
+  dplyr::select(
+    `US-CRS Score`      = score,
+    `Log-Odds Range`    = logodds_range
+  ) %>%
+  gt() %>%
+  tab_header(
+    title    = "US-CRS Score Mapping Table",
+    subtitle = "Reference population: Adult heart transplant candidates, January 2019 \u2013 December 2024"
+  ) %>%
+  tab_footnote(
+    footnote = paste0(
+      "US-CRS scores derived from Model C. Raw hazard capped at 99th percentile (log-odds: ",
+      sprintf("%.6f", lo_haz_99),
+      "), converted to log-odds, and linearly scaled to integers 1\u201350 via min-max normalization. ",
+      "Score 50 denotes highest predicted mortality risk."
+    ),
+    locations = cells_title(groups = "title")
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_style(
+    style     = cell_fill(color = "#F2F2F2"),
+    locations = cells_body(rows = seq(1, 50, 2))
+  ) %>%
+  tab_style(
+    style     = cell_text(align = "center"),
+    locations = cells_body(columns = `US-CRS Score`)
+  ) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size            = px(12),
+    heading.title.font.size    = px(14),
+    heading.subtitle.font.size = px(12),
+    column_labels.font.weight  = "bold"
+  )
+
+```
+
+``` {r supplemental match run analysis}
+
+candidate_demo <- cand_thor2025q2 %>%
+  dplyr::select(PX_ID, CAN_GENDER, CAN_RACE_SRTR, CAN_RACE_WHITE, CAN_ABO,
+                CAN_HGT_CM, CAN_WGT_KG, CAN_LISTING_CTR_CD) %>%
+  distinct(PX_ID, .keep_all = TRUE) %>%
+  mutate(
+    sex = case_when(
+      CAN_GENDER == "M" ~ "Male",
+      CAN_GENDER == "F" ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    small_stature = case_when(
+      CAN_GENDER == "M" & CAN_HGT_CM < 160.4 ~ 1,
+      CAN_GENDER == "F" & CAN_HGT_CM < 147.3 ~ 1,
+      CAN_GENDER %in% c("M", "F") & !is.na(CAN_HGT_CM) ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+cat("N candidates in candidate_demo:", nrow(candidate_demo), "\n")
+
+library(data.table)
+
+# Build input, same structure as prepare_dedup_input, but keep sex instead of survival vars
+build_sex_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    left_join(candidate_demo %>% dplyr::select(PX_ID, sex), by = "PX_ID") %>%
+    filter(!is.na(sex)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      sex
+    ) %>%
+    as.data.table()
+}
+
+dt_sex_current <- build_sex_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_sex_tier_v2 <- build_sex_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_sex_rs <- build_sex_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+
+# One random match run per candidate per position, then compute % female at each position
+compute_pct_female_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+  
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+  
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+  
+  dt_dedup[, .(
+    n          = .N,
+    pct_female = 100 * mean(sex == "Female")
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+
+pct_female_current <- compute_pct_female_l1(dt_sex_current, "6-Status")
+pct_female_tier_v2 <- compute_pct_female_l1(dt_sex_tier_v2, "6-Status US-CRS")
+pct_female_rs      <- compute_pct_female_l1(dt_sex_rs, "National US-CRS")
+
+pct_female_by_seq <- bind_rows(pct_female_current, pct_female_tier_v2, pct_female_rs)
+
+# Plot
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_female_l1 <- pct_female_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_female, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 25)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates Who Are Women",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_pct_female_l1)
+
+
+
+
+
+
+
+
+# Build input for blood type, same dedup approach
+build_blood_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    left_join(candidate_demo %>% dplyr::select(PX_ID, CAN_ABO), by = "PX_ID") %>%
+    filter(!is.na(CAN_ABO)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      CAN_ABO
+    ) %>%
+    as.data.table()
+}
+
+dt_blood_current <- build_blood_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_blood_tier_v2 <- build_blood_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_blood_rs      <- build_blood_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+# One random match run per candidate per position, then compute % type-O at each position
+compute_pct_o_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+
+  dt_dedup[, .(
+    n     = .N,
+    pct_o = 100 * mean(CAN_ABO == "O")
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+pct_o_current <- compute_pct_o_l1(dt_blood_current, "6-Status")
+pct_o_tier_v2 <- compute_pct_o_l1(dt_blood_tier_v2, "6-Status US-CRS")
+pct_o_rs      <- compute_pct_o_l1(dt_blood_rs, "National US-CRS")
+
+pct_o_by_seq <- bind_rows(pct_o_current, pct_o_tier_v2, pct_o_rs)
+
+# Plot
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_o_l1 <- pct_o_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_o, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 50)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates with Blood Type O",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_pct_o_l1)
+
+
+
+
+
+
+
+# Add CAN_RACE_WHITE to candidate_demo if not already selected
+candidate_demo <- cand_thor2025q2 %>%
+  dplyr::select(PX_ID, CAN_GENDER, CAN_RACE_SRTR, CAN_RACE_WHITE, CAN_ABO,
+                CAN_HGT_CM, CAN_WGT_KG) %>%
+  distinct(PX_ID, .keep_all = TRUE) %>%
+  left_join(candidate_demo %>% dplyr::select(-CAN_GENDER, -CAN_RACE_SRTR, -CAN_ABO,
+                                             -CAN_HGT_CM, -CAN_WGT_KG),
+            by = "PX_ID")
+
+# Build input for non-white race, using CAN_RACE_WHITE directly
+build_race_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    left_join(candidate_demo %>% dplyr::select(PX_ID, CAN_RACE_WHITE), by = "PX_ID") %>%
+    filter(!is.na(CAN_RACE_WHITE)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      CAN_RACE_WHITE
+    ) %>%
+    as.data.table()
+}
+
+dt_race_current <- build_race_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_race_tier_v2 <- build_race_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_race_rs      <- build_race_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+# One random match run per candidate per position, then compute % non-white at each position
+compute_pct_nonwhite_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+  
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+  
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+  
+  dt_dedup[, .(
+    n            = .N,
+    pct_nonwhite = 100 * mean(CAN_RACE_WHITE == 0)
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+pct_nonwhite_current <- compute_pct_nonwhite_l1(dt_race_current, "6-Status")
+pct_nonwhite_tier_v2 <- compute_pct_nonwhite_l1(dt_race_tier_v2, "6-Status US-CRS")
+pct_nonwhite_rs      <- compute_pct_nonwhite_l1(dt_race_rs, "National US-CRS")
+
+pct_nonwhite_by_seq <- bind_rows(pct_nonwhite_current, pct_nonwhite_tier_v2, pct_nonwhite_rs)
+
+# Plot
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_nonwhite_l1 <- pct_nonwhite_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_nonwhite, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 45)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates Who Are Non-White",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_pct_nonwhite_l1)
+
+
+
+
+
+
+
+
+
+# Small stature flag: height < 2 SD below CDC sex-specific mean
+# Men: mean 175.4 cm, SD 7.5 cm -> threshold 160.4 cm
+# Women: mean 161.5 cm, SD 7.1 cm -> threshold 147.3 cm
+candidate_demo <- candidate_demo %>%
+  mutate(
+    small_stature = case_when(
+      CAN_GENDER == "M" & CAN_HGT_CM < 160.4 ~ 1,
+      CAN_GENDER == "F" & CAN_HGT_CM < 147.3 ~ 1,
+      CAN_GENDER %in% c("M", "F") & !is.na(CAN_HGT_CM) ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+cat("N small stature:", sum(candidate_demo$small_stature == 1, na.rm = TRUE), "\n")
+cat("% of cohort with height data:",
+    round(100 * mean(candidate_demo$small_stature, na.rm = TRUE), 1), "%\n")
+
+build_size_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    left_join(candidate_demo %>% dplyr::select(PX_ID, small_stature), by = "PX_ID") %>%
+    filter(!is.na(small_stature)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      small_stature
+    ) %>%
+    as.data.table()
+}
+
+dt_size_current <- build_size_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_size_tier_v2 <- build_size_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_size_rs      <- build_size_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+compute_pct_small_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+  
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+  
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+  
+  dt_dedup[, .(
+    n         = .N,
+    pct_small = 100 * mean(small_stature == 1)
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+pct_small_current <- compute_pct_small_l1(dt_size_current, "6-Status")
+pct_small_tier_v2 <- compute_pct_small_l1(dt_size_tier_v2, "6-Status US-CRS")
+pct_small_rs      <- compute_pct_small_l1(dt_size_rs, "National US-CRS")
+
+pct_small_by_seq <- bind_rows(pct_small_current, pct_small_tier_v2, pct_small_rs)
+
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_small_l1 <- pct_small_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_small, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 10)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates with Small Stature\n(<2 SD Below Sex-Specific Mean)",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_pct_small_l1)
+
+
+
+#Tall flag for patients > 6 feet
+
+# Tall stature flag: height >= 6 feet (182.9 cm), not sex-specific
+candidate_demo <- candidate_demo %>%
+  mutate(
+    tall_stature = case_when(
+      CAN_HGT_CM >= 182.9 ~ 1,
+      !is.na(CAN_HGT_CM) ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+cat("N tall stature (>=6ft):", sum(candidate_demo$tall_stature == 1, na.rm = TRUE), "\n")
+cat("% of cohort with height data:",
+    round(100 * mean(candidate_demo$tall_stature, na.rm = TRUE), 1), "%\n")
+
+build_size_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    left_join(candidate_demo %>% dplyr::select(PX_ID, tall_stature), by = "PX_ID") %>%
+    filter(!is.na(tall_stature)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      tall_stature
+    ) %>%
+    as.data.table()
+}
+
+dt_size_current <- build_size_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_size_tier_v2 <- build_size_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_size_rs      <- build_size_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+compute_pct_tall_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+
+  dt_dedup[, .(
+    n        = .N,
+    pct_tall = 100 * mean(tall_stature == 1)
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+pct_tall_current <- compute_pct_tall_l1(dt_size_current, "6-Status")
+pct_tall_tier_v2 <- compute_pct_tall_l1(dt_size_tier_v2, "6-Status US-CRS")
+pct_tall_rs      <- compute_pct_tall_l1(dt_size_rs, "National US-CRS")
+
+pct_tall_by_seq <- bind_rows(pct_tall_current, pct_tall_tier_v2, pct_tall_rs)
+
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_tall_l1 <- pct_tall_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_tall, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 30)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates \u22656 Feet Tall",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_tall_l1 <- p_pct_tall_l1)
+
+
+
+#This is for LVAD percentage at each match run sequence
+
+setDT(mrdat_lvad)
+mrdat_lvad[, current_date := as.Date(current_date)]
+setkey(mrdat, PX_ID, current_date)
+
+build_lvad_input <- function(cf_data, seq_col, max_seq = 100) {
+  cf <- cf_data %>%
+    filter(!is_pediatric, .data[[seq_col]] <= max_seq) %>%
+    dplyr::select(MATCH_ID, PX_ID, MATCH_SUBMIT_DT, all_of(seq_col)) %>%
+    rename(position = all_of(seq_col)) %>%
+    mutate(match_date = as.Date(MATCH_SUBMIT_DT)) %>%
+    as.data.table()
+  
+  # Rolling join: for each match run row, pull the most recent mrdat
+  # snapshot (current_date) at or before match_date, within a 14-day window
+  joined <- mrdat_lvad[, .(PX_ID, current_date, durable_LVAD)][
+    cf, on = .(PX_ID, current_date = match_date), roll = 7
+  ]
+  
+  joined %>%
+    filter(!is.na(durable_LVAD)) %>%
+    dplyr::select(
+      candidate_id = PX_ID,
+      match_run_id = MATCH_ID,
+      position,
+      durable_LVAD
+    ) %>%
+    as.data.table()
+}
+
+dt_lvad_current <- build_lvad_input(complete_match_runs, "PTR_SEQUENCE_NUM")
+dt_lvad_tier_v2 <- build_lvad_input(ptr_counterfactual_modC_tier_v2, "new_sequence_modC_tier_v2")
+dt_lvad_rs      <- build_lvad_input(ptr_counterfactual_modC_rs, "new_sequence_modC_rs")
+
+compute_pct_lvad_l1 <- function(dt, system_name, p_max = 100, n_min = 20, seed = 20240414L) {
+  set.seed(seed)
+  setDT(dt)
+  dt[, candidate_id := as.character(candidate_id)]
+  
+  dt_dedup <- dt[, .SD[sample.int(.N, 1L)], by = .(candidate_id, position)]
+  
+  cat(sprintf("%s: %d unique candidates after dedup\n",
+              system_name, uniqueN(dt_dedup$candidate_id)))
+  
+  dt_dedup[, .(
+    n        = .N,
+    pct_lvad = 100 * mean(durable_LVAD == 1)
+  ), by = position][n >= n_min][order(position)][, System := system_name][]
+}
+
+pct_lvad_current <- compute_pct_lvad_l1(dt_lvad_current, "6-Status")
+pct_lvad_tier_v2 <- compute_pct_lvad_l1(dt_lvad_tier_v2, "6-Status US-CRS")
+pct_lvad_rs      <- compute_pct_lvad_l1(dt_lvad_rs, "National US-CRS")
+
+pct_lvad_by_seq <- bind_rows(pct_lvad_current, pct_lvad_tier_v2, pct_lvad_rs)
+
+colors_obs <- c("6-Status"        = "#374e55",
+                "6-Status US-CRS" = "#df8f44",
+                "National US-CRS" = "#b24745")
+
+p_pct_lvad_l1 <- pct_lvad_by_seq %>%
+  filter(position <= 100) %>%
+  ggplot(aes(x = position, y = pct_lvad, color = System)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = colors_obs) +
+  coord_cartesian(xlim = c(1, 100), ylim = c(0, 50)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1, scale = 1)) +
+  guides(color = guide_legend(nrow = 1)) +
+  labs(
+    x     = "Match Run Sequence Position",
+    y     = "% of Candidates with Durable LVAD",
+    color = "Allocation System"
+  ) +
+  theme_classic(base_size = 16) +
+  theme(
+    axis.text       = element_text(size = 15),
+    axis.title      = element_text(size = 15),
+    legend.text     = element_text(size = 15),
+    legend.title    = element_text(face = "bold", size = 15),
+    legend.position = "bottom"
+  )
+print(p_pct_lvad_l1)
+
+
+
+```
